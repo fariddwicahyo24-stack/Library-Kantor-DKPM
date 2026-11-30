@@ -9,6 +9,37 @@ npm install
 npm run dev
 ```
 
+## Input katalog dari foto
+
+Pada menu Katalog, pilih Tambah, lalu Ambil foto atau Unggah foto sampul.
+OCR membaca judul, ISBN, penerbit, dan label jenis yang terlihat. Foto langsung
+menjadi gambar sampul. Sistem mencari metadata yang cocok melalui Google Books,
+dengan Open Library sebagai cadangan. Judul atau ISBN yang diketik juga dicari
+otomatis setelah pengguna berhenti mengetik. Pencarian hanya melengkapi kolom
+yang kosong dan tidak menimpa isian manual.
+
+Judul, jenis, dan sumber wajib dilengkapi sebelum disimpan. Jenis tidak lagi
+otomatis dianggap Buku: jika tidak ada bukti dari foto atau katalog daring,
+kolom tetap kosong. ISBN, tanggal, kelengkapan, tautan, lampiran dokumen, dan
+keterangan tersedia di Detail tambahan. Foto sampul disimpan dalam dokumen
+katalog sebagai JPEG terkompresi, maksimal 180.000 karakter data URL; dokumen
+lampiran tetap diunggah ke Google Drive saat menyimpan.
+
+Kamera web memerlukan HTTPS atau localhost dan izin kamera. Tombol Kamera
+perangkat serta Unggah foto tersedia sebagai alternatif. Model OCR bahasa
+Indonesia dan Inggris diunduh pada penggunaan pertama, sehingga perlu koneksi
+internet. Pencarian daring yang gagal tetap mempertahankan hasil foto agar
+pengguna dapat menyelesaikan input secara manual.
+
+Opsional, tambahkan `VITE_GOOGLE_BOOKS_API_KEY` pada `.env.local` untuk memakai
+kuota Google Books milik proyek. Aktifkan Books API dan batasi kunci sesuai
+domain aplikasi karena variabel Vite dapat dibaca oleh klien. Tanpa kunci,
+Google Books publik dan pencarian cadangan Open Library tetap dicoba.
+
+Referensi API: [Tesseract.js](https://github.com/naptha/tesseract.js/blob/master/docs/api.md),
+[Google Books](https://developers.google.com/books/docs/v1/using),
+dan [Open Library](https://openlibrary.org/dev/docs/api/search).
+
 ## Membuat APK Android
 
 Pastikan Android Studio dan Android SDK sudah terpasang, lalu jalankan:

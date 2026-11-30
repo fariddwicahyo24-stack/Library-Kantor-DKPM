@@ -2,11 +2,10 @@ import React, { useState, useEffect, useRef } from 'react';
 import { 
   Home, CalendarCheck, Camera, FolderOpen, TrendingUp, UploadCloud, 
   Plus, CheckCircle2, Clock, Search, Bell, X, Image as ImageIcon, 
-  Copy, PlusCircle, FileText, User, AlertTriangle, Edit2, ChevronRight, 
+  Copy, PlusCircle, FileText, User, AlertTriangle, Edit2,
   FolderPlus, File, History, Phone, MapPin, AlignLeft, Download, 
-  ExternalLink, AlertCircle, Filter, ArrowUpDown, Upload, LogOut, Laptop, Cloud,
+  ExternalLink, AlertCircle, Filter, ArrowUpDown, LogOut, Laptop, Cloud,
   Move, Trash2, Award, TrendingDown, Archive, CalendarDays, RefreshCw, Link as LinkIcon,
-  ScanLine, BookOpen, ImagePlus, Sparkles
 } from 'lucide-react';
 
 // === 1. FIREBASE CONFIGURATION & INITIALIZATION ===
@@ -22,7 +21,8 @@ import { FirebaseAuthentication } from "@capacitor-firebase/authentication";
 
 import { getOverdueTaskPenalty, getTaskPointValue } from './kinerja.js';
 import { downloadRemoteDocument, saveBase64Document } from './deviceFiles.js';
-import { applyBookMetadata, createBookDraft, extractIsbn, getGoogleBookSearchUrl, lookupBookMetadata, normalizeIsbn } from './catalogBookLookup.js';
+import { CATALOG_CATEGORIES, normalizeIsbn } from './catalogBookLookup.js';
+import CatalogEntryForm from './CatalogEntryForm.jsx';
 import { getFirebaseErrorMessage, subscribeServerCollections } from './firestoreSync.js';
 import {
   addNotificationNavigationListener,
@@ -1862,235 +1862,7 @@ function PeminjamanKatalogView({ user, catalogItems, catalogLoans, handleAddActi
   );
 }
 
-function BookScannerModal({ onClose, onApply, initialMode = 'camera', initialQuery = '' }) {
-  const videoRef = useRef(null);
-  const imageInputRef = useRef(null);
-  const streamRef = useRef(null);
-  const scanTimerRef = useRef(null);
-  const scanLockRef = useRef(false);
-  const cameraSessionRef = useRef(0);
-  const mountedRef = useRef(true);
-  const [cameraEnabled, setCameraEnabled] = useState(initialMode === 'camera');
-  const [status, setStatus] = useState(initialMode === 'camera' ? 'opening' : 'idle');
-  const [message, setMessage] = useState(initialMode === 'camera' ? 'Meminta akses kamera...' : 'Ketik judul atau ISBN untuk mencari buku di Google melalui internet.');
-  const [ocrProgress, setOcrProgress] = useState(0);
-  const [manualQuery, setManualQuery] = useState(initialQuery);
-  const [scanDraft, setScanDraft] = useState(() => createBookDraft({ text: initialQuery }));
-  const [result, setResult] = useState(null);
-
-  const stopCamera = () => {
-    cameraSessionRef.current += 1;
-    if (scanTimerRef.current) window.clearTimeout(scanTimerRef.current);
-    scanTimerRef.current = null;
-    streamRef.current?.getTracks().forEach(track => track.stop());
-    streamRef.current = null;
-  };
-
-  const findBook = async ({ isbn = '', text = '' }) => {
-    if (scanLockRef.current) return;
-    scanLockRef.current = true;
-    stopCamera();
-    setResult(null);
-    const draft = createBookDraft({ isbn, text });
-    setScanDraft(draft);
-    setManualQuery(draft.title || draft.isbn || text);
-    setStatus('lookup');
-    setMessage('Mencari buku di Google melalui internet...');
-    try {
-      const metadata = await lookupBookMetadata({ isbn, text });
-      if (!mountedRef.current) return;
-      if (metadata.found) {
-        setResult(metadata);
-        setStatus('found');
-        setMessage('Data ditemukan di Google Books. Periksa sebelum digunakan.');
-      } else {
-        setStatus('not-found');
-        setMessage('Informasi tambahan belum ditemukan di Google Books. Cari di Google, atau lanjut isi judul, jenis, dan data yang tersedia di form Katalog.');
-      }
-    } catch (error) {
-      if (!mountedRef.current) return;
-      setStatus('error');
-      setMessage(error.message || 'Data buku tidak berhasil ditemukan.');
-    } finally {
-      scanLockRef.current = false;
-    }
-  };
-
-  const detectBarcode = async (source) => {
-    if (!('BarcodeDetector' in window)) return '';
-    try {
-      const detector = new window.BarcodeDetector({ formats: ['ean_13', 'ean_8', 'code_128'] });
-      const barcodes = await detector.detect(source);
-      const isbnBarcode = barcodes.find(item => {
-        const value = normalizeIsbn(item.rawValue || '');
-        return value.length === 13 && (value.startsWith('978') || value.startsWith('979'));
-      });
-      return isbnBarcode ? normalizeIsbn(isbnBarcode.rawValue) : '';
-    } catch (error) {
-      console.warn('Pemindai barcode bawaan tidak tersedia.', error);
-      return '';
-    }
-  };
-
-  const readPhoto = async (imageBlob) => {
-    if (!imageBlob) return;
-    stopCamera();
-    setResult(null);
-    setStatus('ocr');
-    setOcrProgress(0);
-    setMessage('Memeriksa barcode pada foto...');
-    try {
-      const bitmap = typeof createImageBitmap === 'function' ? await createImageBitmap(imageBlob) : imageBlob;
-      const barcodeIsbn = await detectBarcode(bitmap);
-      if (bitmap?.close) bitmap.close();
-      if (barcodeIsbn) {
-        await findBook({ isbn: barcodeIsbn });
-        return;
-      }
-
-      setMessage('Membaca judul dan ISBN dengan OCR...');
-      const { createWorker } = await import('tesseract.js');
-      const worker = await createWorker('eng', 1, {
-        logger: progress => {
-          if (progress.status === 'recognizing text' && mountedRef.current) {
-            setOcrProgress(Math.round((progress.progress || 0) * 100));
-          }
-        },
-      });
-      let ocrResult;
-      try {
-        ocrResult = await worker.recognize(imageBlob);
-      } finally {
-        await worker.terminate();
-      }
-      const text = ocrResult?.data?.text || '';
-      const isbn = extractIsbn(text);
-      await findBook({ isbn, text });
-    } catch (error) {
-      if (!mountedRef.current) return;
-      scanLockRef.current = false;
-      setStatus('error');
-      setMessage(error.message || 'Foto tidak berhasil dibaca. Coba foto halaman ISBN dengan lebih dekat.');
-    }
-  };
-
-  const captureFrame = () => {
-    const video = videoRef.current;
-    if (!video?.videoWidth) return;
-    const canvas = document.createElement('canvas');
-    canvas.width = video.videoWidth;
-    canvas.height = video.videoHeight;
-    canvas.getContext('2d').drawImage(video, 0, 0);
-    canvas.toBlob(blob => readPhoto(blob), 'image/jpeg', 0.92);
-  };
-
-  const startCamera = async () => {
-    stopCamera();
-    setCameraEnabled(true);
-    const cameraSession = cameraSessionRef.current;
-    setResult(null);
-    setStatus('opening');
-    setMessage('Meminta akses kamera...');
-    try {
-      if (!navigator.mediaDevices?.getUserMedia) throw new Error('Kamera langsung tidak didukung. Gunakan tombol Ambil/Unggah Foto.');
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } },
-        audio: false,
-      });
-      if (!mountedRef.current || cameraSession !== cameraSessionRef.current) {
-        stream.getTracks().forEach(track => track.stop());
-        return;
-      }
-      streamRef.current = stream;
-      const video = videoRef.current;
-      video.srcObject = stream;
-      await video.play();
-      setStatus('scanning');
-      setMessage('Arahkan barcode ISBN ke dalam kotak. Pemindaian berlangsung otomatis.');
-
-      if ('BarcodeDetector' in window) {
-        const scanVideo = async () => {
-          if (!mountedRef.current || !streamRef.current || scanLockRef.current) return;
-          if (video.readyState >= 2) {
-            const isbn = await detectBarcode(video);
-            if (isbn) {
-              await findBook({ isbn });
-              return;
-            }
-          }
-          scanTimerRef.current = window.setTimeout(scanVideo, 450);
-        };
-        scanVideo();
-      } else {
-        setMessage('Pemindaian barcode otomatis tidak didukung perangkat ini. Foto sampul atau halaman ISBN.');
-      }
-    } catch (error) {
-      if (!mountedRef.current || cameraSession !== cameraSessionRef.current) return;
-      setStatus('camera-error');
-      setMessage(error.name === 'NotAllowedError'
-        ? 'Izin kamera ditolak. Izinkan kamera di pengaturan, atau gunakan Ambil/Unggah Foto.'
-        : (error.message || 'Kamera tidak dapat dibuka.'));
-    }
-  };
-
-  useEffect(() => {
-    mountedRef.current = true;
-    if (initialMode === 'camera') startCamera();
-    return () => {
-      mountedRef.current = false;
-      stopCamera();
-    };
-  }, [initialMode]);
-
-  const closeModal = () => {
-    stopCamera();
-    onClose();
-  };
-
-  const isBusy = status === 'ocr' || status === 'lookup';
-  const googleSearchUrl = getGoogleBookSearchUrl({ text: manualQuery });
-  const continueWithForm = () => {
-    onApply(scanDraft);
-    closeModal();
-  };
-
-  return (
-    <div className="fixed inset-0 z-[100] bg-slate-950/70 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4" role="dialog" aria-modal="true" aria-label="Cari atau scan buku">
-      <div className="w-full max-w-2xl max-h-[96vh] overflow-y-auto bg-white rounded-t-3xl sm:rounded-3xl shadow-2xl">
-        <div className="sticky top-0 z-10 bg-white/95 backdrop-blur px-5 py-4 border-b border-slate-100 flex items-center justify-between">
-          <div className="flex items-center gap-3"><div className="w-10 h-10 rounded-xl bg-orange-100 text-orange-600 flex items-center justify-center"><BookOpen size={21}/></div><div><h3 className="font-black text-slate-800">{cameraEnabled ? 'Scan Buku' : 'Cari Buku Online'}</h3><p className="text-[10px] text-slate-500">Judul atau ISBN · pencarian Google melalui internet</p></div></div>
-          <button onClick={closeModal} className="p-2 rounded-xl text-slate-400 hover:bg-slate-100 hover:text-slate-700" aria-label="Tutup pemindai"><X size={21}/></button>
-        </div>
-
-        <div className="p-5 space-y-4">
-          {(cameraEnabled || result) && <div className="relative overflow-hidden rounded-2xl bg-slate-950 aspect-[4/3] sm:aspect-video">
-            <video ref={videoRef} muted playsInline className={`w-full h-full object-cover ${result ? 'opacity-25' : ''}`} />
-            {!result && <div className="absolute inset-[17%] border-2 border-white/90 rounded-2xl shadow-[0_0_0_999px_rgba(2,6,23,0.36)] pointer-events-none"><span className="absolute -top-px -left-px w-8 h-8 border-t-4 border-l-4 border-orange-500 rounded-tl-2xl"/><span className="absolute -top-px -right-px w-8 h-8 border-t-4 border-r-4 border-orange-500 rounded-tr-2xl"/><span className="absolute -bottom-px -left-px w-8 h-8 border-b-4 border-l-4 border-orange-500 rounded-bl-2xl"/><span className="absolute -bottom-px -right-px w-8 h-8 border-b-4 border-r-4 border-orange-500 rounded-br-2xl"/></div>}
-            {(status === 'opening' || status === 'lookup' || status === 'ocr') && <div className="absolute inset-0 flex flex-col items-center justify-center bg-slate-950/55 text-white"><RefreshCw size={28} className="animate-spin mb-3"/><p className="text-xs font-bold">{status === 'ocr' && ocrProgress ? `Membaca teks ${ocrProgress}%` : message}</p></div>}
-            {result && <div className="absolute inset-0 p-5 flex items-center justify-center"><div className="w-full max-w-md bg-white rounded-2xl p-4 shadow-xl flex gap-4">{result.coverUrl ? <img src={result.coverUrl} alt="Sampul buku" className="w-20 h-28 object-cover rounded-lg bg-slate-100"/> : <div className="w-20 h-28 shrink-0 rounded-lg bg-orange-100 text-orange-500 flex items-center justify-center"><BookOpen size={30}/></div>}<div className="min-w-0"><span className="inline-flex items-center gap-1 text-[9px] font-bold bg-green-100 text-green-700 px-2 py-1 rounded-full"><Sparkles size={10}/> Ditemukan</span><h4 className="text-sm font-black text-slate-800 mt-2 line-clamp-3">{result.title}</h4><p className="text-[11px] text-slate-500 mt-1">{result.source || 'Penerbit tidak tercantum'}</p>{result.isbn && <p className="text-[10px] font-mono text-slate-400 mt-1">ISBN {result.isbn}</p>}</div></div></div>}
-          </div>}
-
-          <div className={`rounded-xl border p-3 flex gap-2.5 ${status === 'error' || status === 'camera-error' ? 'bg-red-50 border-red-200 text-red-700' : status === 'found' ? 'bg-green-50 border-green-200 text-green-700' : 'bg-orange-50 border-orange-100 text-orange-700'}`}><AlertCircle size={16} className="shrink-0 mt-0.5"/><p className="text-[11px] leading-relaxed font-medium">{message}</p></div>
-
-          {!result && <>
-            <div className="grid grid-cols-2 gap-3">
-              <button onClick={cameraEnabled ? captureFrame : startCamera} disabled={cameraEnabled ? status !== 'scanning' : isBusy} className="py-3 rounded-xl bg-orange-600 text-white text-xs font-bold flex items-center justify-center gap-2 hover:bg-orange-700 disabled:opacity-40"><Camera size={17}/> {cameraEnabled ? 'Foto Sekarang' : 'Scan dengan Kamera'}</button>
-              <button onClick={() => imageInputRef.current?.click()} disabled={status === 'ocr' || status === 'lookup'} className="py-3 rounded-xl border border-slate-200 text-slate-700 text-xs font-bold flex items-center justify-center gap-2 hover:bg-slate-50 disabled:opacity-40"><ImagePlus size={17}/> Ambil/Unggah Foto</button>
-              <input ref={imageInputRef} type="file" accept="image/*" capture="environment" className="hidden" onChange={event => { const file = event.target.files?.[0]; if (file) readPhoto(file); event.target.value = ''; }}/>
-            </div>
-            <label htmlFor="book-online-query" className="block text-[10px] font-bold text-slate-500 uppercase">Cari judul atau ISBN di Google</label>
-            <div className="flex gap-2"><input id="book-online-query" value={manualQuery} disabled={isBusy} onChange={event => { setManualQuery(event.target.value); setScanDraft(createBookDraft({ text: event.target.value })); }} onKeyDown={event => { if (event.key === 'Enter' && manualQuery.trim() && !isBusy) findBook({ text: manualQuery }); }} placeholder="Judul buku atau ISBN" className="min-w-0 flex-1 p-3 bg-slate-50 border border-slate-200 rounded-xl text-sm outline-none focus:ring-2 focus:ring-orange-500"/><button onClick={() => findBook({ text: manualQuery })} disabled={!manualQuery.trim() || isBusy} className="px-4 rounded-xl bg-slate-800 text-white text-xs font-bold disabled:opacity-40">{status === 'lookup' ? 'Mencari...' : 'Cari Online'}</button></div>
-            {googleSearchUrl && <a href={googleSearchUrl} target="_blank" rel="noopener noreferrer" className="flex items-center justify-center gap-2 py-3 rounded-xl border border-slate-200 text-slate-700 text-xs font-bold hover:bg-slate-50"><ExternalLink size={16}/> Cari di Google</a>}
-            <button onClick={continueWithForm} disabled={isBusy} className="w-full py-3 rounded-xl bg-orange-600 text-white text-xs font-bold hover:bg-orange-700 disabled:opacity-40">Lanjut isi form Katalog</button>
-            {(status === 'error' || status === 'camera-error') && <button onClick={startCamera} className="w-full py-2.5 text-xs font-bold text-orange-600 hover:bg-orange-50 rounded-xl">Coba Buka Kamera Lagi</button>}
-          </>}
-
-          {result && <div className="flex flex-col-reverse sm:flex-row gap-2 sm:justify-end"><button onClick={startCamera} className="px-5 py-3 rounded-xl text-xs font-bold text-slate-600 hover:bg-slate-100">Scan Ulang</button><button onClick={() => { onApply(result); closeModal(); }} className="px-5 py-3 rounded-xl bg-orange-600 text-white text-xs font-bold shadow-sm hover:bg-orange-700 flex items-center justify-center gap-2"><CheckCircle2 size={16}/> Gunakan Data Ini</button></div>}
-        </div>
-      </div>
-    </div>
-  );
-}
+const createCatalogForm = (title = '') => ({ title, date: new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Jakarta' }).format(new Date()), category: '', source: '', isbn: '', coverUrl: '', tags: [], webLink: '', fileLink: '', desc: '', fileName: '' });
 
 function KatalogView({ user, catalogItems, catalogLoans, handleAddActivity }) {
   const [searchQuery, setSearchQuery] = useState('');
@@ -2104,33 +1876,32 @@ function KatalogView({ user, catalogItems, catalogLoans, handleAddActivity }) {
   const [editingCatalogId, setEditingCatalogId] = useState(null);
   const [selectedCatalogFile, setSelectedCatalogFile] = useState(null);
   const [downloadingCatalogId, setDownloadingCatalogId] = useState(null);
-  const [isScannerOpen, setIsScannerOpen] = useState(false);
-  const [scannerMode, setScannerMode] = useState('camera');
+  const [scannerMode, setScannerMode] = useState('manual');
   
   const [confirmDelete, setConfirmDelete] = useState(null); 
-  const fileInputRef = useRef(null);
-  const filterCategories = ['Semua', 'Buku', 'Majalah', 'Brosur', 'Katalog Produk', 'Lainnya'];
+  const filterCategories = ['Semua', ...CATALOG_CATEGORIES];
   const sortOptionsList = ['Terbaru Ditambah', 'Terbaru Diedit', 'Nama (A-Z)', 'Jenis'];
-  const kelengkapanOptions = ['Fisik', 'Digital', 'Pricelist', 'Sampel'];
 
-  const [newData, setNewData] = useState({ title: '', date: new Date().toISOString().split('T')[0], category: 'Buku', source: '', isbn: '', tags: [], webLink: '', fileLink: '', desc: '', fileName: '' });
+  const [newData, setNewData] = useState(() => createCatalogForm());
 
   const openBookLookup = (mode) => {
     if (!isAddingData) {
-      setNewData({ title: searchQuery.trim(), date: new Date().toISOString().split('T')[0], category: 'Buku', source: '', isbn: '', tags: [], webLink: '', fileLink: '', desc: '', fileName: '' });
+      setNewData(createCatalogForm(searchQuery.trim()));
       setEditingCatalogId(null);
       setSelectedCatalogFile(null);
       setIsAddingData(true);
     }
     setScannerMode(mode);
-    setIsScannerOpen(true);
   };
 
-  const toggleTag = (tag) => { setNewData(prev => ({ ...prev, tags: prev.tags.includes(tag) ? prev.tags.filter(t => t !== tag) : [...prev.tags, tag] })); };
-  const handleFileUpload = (e) => { if (e.target.files && e.target.files[0]) { setSelectedCatalogFile(e.target.files[0]); setNewData({...newData, fileName: e.target.files[0].name}); } };
+  const handleFileUpload = (event) => {
+    const file = event.target.files?.[0];
+    if (file) { setSelectedCatalogFile(file); setNewData(previous => ({ ...previous, fileName: file.name })); }
+  };
 
   const handleSaveKatalog = async () => {
-    if (!newData.title.trim()) return alert('Nama Item wajib diisi!');
+    if (isSubmitting) return;
+    if (!newData.title.trim() || !newData.category || !newData.source.trim()) return alert('Judul, jenis, dan sumber wajib diisi.');
     setIsSubmitting(true); setUploadProgress(10);
     try {
       let uploadedFileUrl = null;
@@ -2156,19 +1927,19 @@ function KatalogView({ user, catalogItems, catalogLoans, handleAddActivity }) {
       let finalWebLink = newData.webLink; if (finalWebLink && !finalWebLink.startsWith('http')) finalWebLink = 'https://' + finalWebLink;
       let finalFileLink = uploadedFileUrl || newData.fileLink; if (finalFileLink && !finalFileLink.startsWith('http')) finalFileLink = 'https://' + finalFileLink;
 
-      const catalogPayload = { category: newData.category, title: newData.title, addedBy: user.name, date: newData.date, source: newData.source, isbn: normalizeIsbn(newData.isbn), tags: newData.tags, webLink: finalWebLink, fileLink: finalFileLink, desc: newData.desc, fileName: newData.fileName, updatedAt: new Date().toISOString() };
+      const catalogPayload = { category: newData.category, title: newData.title.trim(), coverUrl: newData.coverUrl || '', addedBy: user.name, date: newData.date, source: newData.source.trim(), isbn: normalizeIsbn(newData.isbn), tags: newData.tags, webLink: finalWebLink, fileLink: finalFileLink, desc: newData.desc, fileName: newData.fileName, updatedAt: new Date().toISOString() };
 
       if (editingCatalogId) { await updateDoc(getDoc('catalogs', editingCatalogId), catalogPayload); handleAddActivity(`Mengedit katalog "${newData.title}"`, 'Edit2', 'text-orange-500', 'bg-orange-50'); } 
       else { catalogPayload.createdAt = new Date().toISOString(); await addDoc(getCol('catalogs'), catalogPayload); handleAddActivity(`Menambahkan katalog "${newData.title}"`, 'FolderPlus', 'text-orange-500', 'bg-orange-50'); }
 
       setUploadProgress(100);
-      setTimeout(() => { setIsSubmitting(false); setUploadProgress(0); setIsAddingData(false); setEditingCatalogId(null); setSelectedCatalogFile(null); setNewData({title: '', date: new Date().toISOString().split('T')[0], category: 'Buku', source: '', isbn: '', tags: [], webLink: '', fileLink: '', desc: '', fileName: ''}); }, 500);
+      setTimeout(() => { setIsSubmitting(false); setUploadProgress(0); setIsAddingData(false); setEditingCatalogId(null); setSelectedCatalogFile(null); setNewData(createCatalogForm()); setScannerMode('manual'); }, 500);
     } catch (error) { setIsSubmitting(false); setUploadProgress(0); console.error(error); alert("Gagal simpan Katalog: " + error.message); }
   };
 
   const handleEditCatalog = (item) => {
-    setNewData({ title: item.title || '', date: item.date || new Date().toISOString().split('T')[0], category: item.category || 'Buku', source: item.source || '', isbn: item.isbn || '', tags: item.tags || [], webLink: item.webLink || item.link || '', fileLink: item.fileLink || '', desc: item.desc || '', fileName: item.fileName || '' });
-    setEditingCatalogId(item.id); setIsAddingData(true);
+    setNewData({ title: item.title || '', date: item.date || createCatalogForm().date, category: item.category || '', coverUrl: item.coverUrl || '', source: item.source || '', isbn: item.isbn || '', tags: item.tags || [], webLink: item.webLink || item.link || '', fileLink: item.fileLink || '', desc: item.desc || '', fileName: item.fileName || '' });
+    setSelectedCatalogFile(null); setScannerMode('manual'); setEditingCatalogId(item.id); setIsAddingData(true);
   };
 
   const handleDeleteCatalog = (id, title) => { setConfirmDelete({ id, title }); };
@@ -2210,50 +1981,18 @@ function KatalogView({ user, catalogItems, catalogLoans, handleAddActivity }) {
   else if (sortOption === 'Jenis') { filteredItems.sort((a, b) => a.category.localeCompare(b.category)); }
 
   if (isAddingData) {
-    return (
-      <div className="space-y-5 animation-fade-in">
-        {isScannerOpen && (
-          <BookScannerModal
-            initialMode={scannerMode}
-            initialQuery={newData.title || newData.isbn}
-            onClose={() => setIsScannerOpen(false)}
-            onApply={metadata => setNewData(previous => applyBookMetadata(previous, metadata))}
-          />
-        )}
-        <div className="flex justify-between items-center gap-3"><h2 className="text-xl font-bold text-slate-800 flex items-center gap-2">{editingCatalogId ? <Edit2 size={20} className="text-orange-600"/> : <Plus size={20} className="text-orange-600"/>} {editingCatalogId ? 'Edit Data Katalog' : 'Input Baru'}</h2><div className="flex items-center gap-2">{!editingCatalogId && <button onClick={() => openBookLookup('camera')} className="px-3 py-2 rounded-xl bg-orange-50 border border-orange-200 text-orange-700 text-xs font-bold flex items-center gap-2 hover:bg-orange-100 transition-colors"><ScanLine size={16}/> <span className="hidden sm:inline">Scan dengan Kamera</span><span className="sm:hidden">Scan</span></button>}<button onClick={() => { setIsAddingData(false); setEditingCatalogId(null); setSelectedCatalogFile(null); setIsScannerOpen(false); }} className="text-slate-400 hover:text-slate-600"><X size={24} /></button></div></div>
-        <div className="bg-white p-5 rounded-3xl shadow-sm border border-slate-100 space-y-5">
-          {!editingCatalogId && <div className="grid gap-3 sm:grid-cols-2"><button onClick={() => openBookLookup('camera')} className="rounded-2xl border border-orange-200 bg-orange-50 p-4 text-left flex items-center gap-3 hover:border-orange-300"><Camera size={24} className="text-orange-600 shrink-0"/><span><span className="block text-sm font-bold">Isi dari kamera</span><span className="block text-[10px] text-slate-500 mt-1">Scan ISBN/barcode atau foto sampul.</span></span></button><button onClick={() => openBookLookup('search')} className="rounded-2xl border border-orange-200 bg-amber-50 p-4 text-left flex items-center gap-3 hover:border-orange-300"><Search size={24} className="text-orange-600 shrink-0"/><span><span className="block text-sm font-bold">Cari Buku Online</span><span className="block text-[10px] text-slate-500 mt-1">Cari judul atau ISBN di Google melalui internet.</span></span></button></div>}
-          <div className="grid grid-cols-2 gap-4">
-            <div className="col-span-2 sm:col-span-1"><label className="block text-[10px] font-bold text-slate-500 mb-1.5 uppercase">Nama Item</label><input type="text" value={newData.title} onChange={e => setNewData({...newData, title: e.target.value})} className="w-full p-3 bg-white border border-slate-200 rounded-xl text-sm focus:ring-2 focus:ring-orange-500 outline-none" /></div>
-            <div className="col-span-2 sm:col-span-1"><label className="block text-[10px] font-bold text-slate-500 mb-1.5 uppercase">Tanggal</label><input type="date" value={newData.date} onChange={e => setNewData({...newData, date: e.target.value})} className="w-full p-3 bg-white border border-slate-200 rounded-xl text-sm focus:ring-2 focus:ring-orange-500 outline-none" /></div>
-            <div className="col-span-2 sm:col-span-1">
-              <label className="block text-[10px] font-bold text-slate-500 mb-1.5 uppercase">Jenis</label>
-              <div className="relative"><select value={newData.category} onChange={e => setNewData({...newData, category: e.target.value})} className="w-full p-3 bg-white border border-slate-200 rounded-xl text-sm focus:ring-2 focus:ring-orange-500 outline-none appearance-none">{filterCategories.filter(c => c !== 'Semua').map(cat => <option key={cat} value={cat}>{cat}</option>)}</select><ChevronRight size={16} className="absolute right-3 top-1/2 -translate-y-1/2 rotate-90 text-slate-400 pointer-events-none"/></div>
-            </div>
-            <div className="col-span-2 sm:col-span-1"><label className="block text-[10px] font-bold text-slate-500 mb-1.5 uppercase">Sumber <span className="normal-case font-medium">(opsional)</span></label><input type="text" value={newData.source} onChange={e => setNewData({...newData, source: e.target.value})} placeholder="Vendor/Penerbit jika diketahui" className="w-full p-3 bg-white border border-slate-200 rounded-xl text-sm focus:ring-2 focus:ring-orange-500 outline-none" /></div>
-            <div className="col-span-2"><label className="block text-[10px] font-bold text-slate-500 mb-1.5 uppercase">ISBN <span className="normal-case font-medium text-slate-400">(opsional)</span></label><div className="relative"><ScanLine size={16} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400"/><input type="text" inputMode="numeric" value={newData.isbn} onChange={e => setNewData({...newData, isbn: e.target.value})} placeholder="Terisi otomatis setelah scan" className="w-full py-3 pl-10 pr-3 bg-white border border-slate-200 rounded-xl text-sm font-mono focus:ring-2 focus:ring-orange-500 outline-none" /></div></div>
-          </div>
-          <div>
-            <label className="block text-[10px] font-bold text-slate-500 mb-2 uppercase">Kelengkapan</label>
-            <div className="flex flex-wrap gap-2">{kelengkapanOptions.map(tag => ( <button key={tag} onClick={() => toggleTag(tag)} className={`px-4 py-2 rounded-lg text-xs font-medium border transition-colors ${newData.tags.includes(tag) ? 'bg-slate-800 text-white border-slate-800' : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'}`}>{tag}</button> ))}</div>
-          </div>
-          <div className="grid grid-cols-2 gap-4">
-            <div className="col-span-2 sm:col-span-1"><label className="block text-[10px] font-bold text-slate-500 mb-1.5 uppercase">Tautan Website / Referensi</label><input type="url" value={newData.webLink} onChange={e => setNewData({...newData, webLink: e.target.value})} placeholder="Ketik www. atau tempel tautan" className="w-full p-3 bg-white border border-slate-200 rounded-xl text-sm focus:ring-2 focus:ring-orange-500 outline-none" /></div>
-            <div className="col-span-2 sm:col-span-1"><label className="block text-[10px] font-bold text-slate-500 mb-1.5 uppercase">Tautan File Digital (G-Drive)</label><input type="url" value={newData.fileLink} onChange={e => setNewData({...newData, fileLink: e.target.value})} placeholder="Pilih otomatis atau tempel link..." className="w-full p-3 bg-white border border-slate-200 rounded-xl text-sm focus:ring-2 focus:ring-orange-500 outline-none" /></div>
-            <div className="col-span-2"><label className="block text-[10px] font-bold text-slate-500 mb-1.5 uppercase">Penginput</label><input type="text" value={user.name} disabled className="w-full p-3 bg-slate-50 border border-slate-200 rounded-xl text-sm text-slate-500 outline-none cursor-not-allowed" /></div>
-          </div>
-          <div>
-            <label className="block text-[10px] font-bold text-slate-500 mb-1.5 uppercase">Atau Unggah Dokumen Langsung</label>
-            <div className="border-2 border-dashed border-orange-200 bg-orange-50/30 rounded-xl p-4 flex flex-col items-center justify-center text-center"><Upload size={20} className="text-orange-500 mb-2" /><p className="text-xs font-bold text-orange-700">{newData.fileName || 'Pilih File PDF / Dokumen'}</p><p className="text-[9px] text-slate-500 mt-1 max-w-[250px]">Otomatis diunggah ke G-Drive: <b>APP DKPM &gt; Library Katalog</b></p><input type="file" accept=".pdf,.doc,.docx" onChange={handleFileUpload} className="hidden" ref={fileInputRef} /><button onClick={() => fileInputRef.current?.click()} className="mt-3 bg-white border border-orange-200 text-orange-600 px-4 py-1.5 rounded-lg text-[10px] font-bold hover:bg-orange-50 transition-colors">Jelajahi File</button></div>
-          </div>
-          <div><label className="block text-[10px] font-bold text-slate-500 mb-1.5 uppercase">Keterangan</label><textarea rows="3" value={newData.desc} onChange={e => setNewData({...newData, desc: e.target.value})} className="w-full p-3 bg-white border border-slate-200 rounded-xl text-sm focus:ring-2 focus:ring-orange-500 outline-none resize-none" /></div>
-          <div className="flex justify-end gap-3 pt-4 border-t border-slate-100 flex-col sm:flex-row">
-            {isSubmitting && ( <div className="flex-1 w-full flex flex-col justify-center pr-4"><div className="flex justify-between items-center mb-1"><span className="text-[10px] font-bold text-orange-700">Menyimpan...</span><span className="text-[10px] font-bold text-orange-700">{uploadProgress}%</span></div><div className="w-full bg-orange-100 rounded-full h-2 overflow-hidden"><div className="bg-orange-600 h-2 rounded-full transition-all duration-300" style={{ width: `${uploadProgress}%` }}></div></div></div> )}
-            <div className="flex gap-2"><button disabled={isSubmitting} onClick={() => { setIsAddingData(false); setEditingCatalogId(null); setSelectedCatalogFile(null); }} className="px-6 py-2.5 text-sm font-bold text-slate-600 hover:bg-slate-100 rounded-xl transition-colors disabled:opacity-50">Batal</button><button disabled={isSubmitting} onClick={handleSaveKatalog} className="px-6 py-2.5 bg-orange-600 text-white text-sm font-bold rounded-xl shadow-md hover:bg-orange-700 transition-all disabled:opacity-50 whitespace-nowrap">{isSubmitting ? 'Memproses...' : (editingCatalogId ? 'Perbarui Data' : 'Simpan ke Cloud')}</button></div>
-          </div>
-        </div>
-      </div>
-    );
+    return <CatalogEntryForm
+      data={newData}
+      setData={setNewData}
+      user={user}
+      editing={Boolean(editingCatalogId)}
+      initialMode={scannerMode}
+      isSubmitting={isSubmitting}
+      uploadProgress={uploadProgress}
+      onFileUpload={handleFileUpload}
+      onSave={handleSaveKatalog}
+      onCancel={() => { setIsAddingData(false); setEditingCatalogId(null); setSelectedCatalogFile(null); setScannerMode('manual'); }}
+    />;
   }
 
   if (activeCatalogTab === 'peminjaman') return <PeminjamanKatalogView user={user} catalogItems={catalogItems} catalogLoans={catalogLoans} handleAddActivity={handleAddActivity} onShowCatalog={() => setActiveCatalogTab('katalog')} defaultCatalogId={selectedBorrowCatalogId} />;
@@ -2262,9 +2001,9 @@ function KatalogView({ user, catalogItems, catalogLoans, handleAddActivity }) {
     <div className="space-y-5 animation-fade-in">
       <div className="flex justify-between items-start">
         <div><h2 className="text-xl font-bold text-slate-800">Daftar Katalog</h2><p className="text-xs font-medium text-slate-500 mt-1">Tersinkronisasi dengan Database</p></div>
-        <div className="flex gap-2"><button onClick={() => { setNewData({title: '', date: new Date().toISOString().split('T')[0], category: 'Buku', source: '', isbn: '', tags: [], webLink: '', fileLink: '', desc: '', fileName: ''}); setEditingCatalogId(null); setIsAddingData(true); }} className="bg-orange-600 text-white px-3 py-2.5 rounded-xl shadow-sm flex items-center gap-1.5 hover:bg-orange-700 active:scale-95 transition-all"><Plus size={16} strokeWidth={3} /><span className="text-xs font-bold pr-1">Tambah</span></button></div>
+        <div className="flex gap-2"><button onClick={() => { setNewData(createCatalogForm()); setScannerMode('manual'); setEditingCatalogId(null); setIsAddingData(true); }} className="bg-orange-600 text-white px-3 py-2.5 rounded-xl shadow-sm flex items-center gap-1.5 hover:bg-orange-700 active:scale-95 transition-all"><Plus size={16} strokeWidth={3} /><span className="text-xs font-bold pr-1">Tambah</span></button></div>
       </div>
-      <button onClick={() => openBookLookup('search')} className="w-full py-3 px-4 rounded-xl border border-orange-200 bg-orange-50 text-orange-700 text-xs font-bold flex items-center justify-center gap-2 hover:bg-orange-100"><Search size={16}/> Cari Buku Online di Google</button>
+      <button onClick={() => openBookLookup('search')} className="w-full py-3 px-4 rounded-xl border border-orange-200 bg-orange-50 text-orange-700 text-xs font-bold flex items-center justify-center gap-2 hover:bg-orange-100"><Search size={16}/> Cari buku online</button>
       <div className="inline-flex bg-slate-100 p-1 rounded-xl border border-slate-200">
         <button className="px-3 py-2 rounded-lg text-xs font-bold bg-white text-orange-600 shadow-sm">Daftar Katalog</button>
         <button onClick={() => { setSelectedBorrowCatalogId(''); setActiveCatalogTab('peminjaman'); }} className="px-3 py-2 rounded-lg text-xs font-bold text-slate-500 hover:text-slate-800">Pinjam Katalog <span className="ml-1 rounded-full bg-rose-100 px-1.5 py-0.5 text-[9px] text-rose-700">{catalogLoans.filter(loan => !loan.returnedAt).length}</span></button>
@@ -2286,7 +2025,7 @@ function KatalogView({ user, catalogItems, catalogLoans, handleAddActivity }) {
               <div className="flex justify-between items-start"><span className="text-[8px] font-bold uppercase tracking-wider bg-slate-100 text-slate-600 px-2 py-1 rounded-md">{item.category}</span>
                 <div className="flex items-center gap-1 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity"><button onClick={() => handleEditCatalog(item)} className="p-1.5 bg-orange-50 text-orange-600 rounded-lg hover:bg-orange-100" title="Edit Katalog"><Edit2 size={12}/></button><button onClick={() => handleDeleteCatalog(item.id, item.title)} className="p-1.5 bg-red-50 text-red-600 rounded-lg hover:bg-red-100" title="Hapus Katalog"><Trash2 size={12}/></button></div>
               </div>
-              <div><h3 className="font-bold text-slate-800 text-base leading-tight mb-1.5 pr-10">{item.title}</h3><div className="flex items-center gap-3 text-[10px] font-medium text-slate-500"><span className="flex items-center gap-1.5"><User size={12} className="text-slate-400"/> {item.addedBy}</span><span className="flex items-center gap-1.5"><CalendarCheck size={12} className="text-slate-400"/> {item.date}</span></div></div>
+              <div className="flex gap-3">{item.coverUrl && <img src={item.coverUrl} alt={`Sampul ${item.title}`} loading="lazy" className="w-14 h-20 shrink-0 rounded-lg object-contain bg-slate-50 border border-slate-100"/>}<div className="min-w-0"><h3 className="font-bold text-slate-800 text-base leading-tight mb-1.5 pr-10">{item.title}</h3><div className="flex items-center gap-3 text-[10px] font-medium text-slate-500"><span className="flex items-center gap-1.5"><User size={12} className="text-slate-400"/> {item.addedBy}</span><span className="flex items-center gap-1.5"><CalendarCheck size={12} className="text-slate-400"/> {item.date}</span></div></div></div>
               <div className={`grid ${item.isbn ? 'grid-cols-2' : 'grid-cols-1'} gap-3 bg-slate-50 p-2.5 rounded-lg border border-slate-100`}><div><p className="text-[8px] font-bold text-slate-400 uppercase mb-0.5">Sumber</p><p className="text-xs font-bold text-slate-700">{item.source}</p></div>{item.isbn && <div className="border-l border-slate-200 pl-3"><p className="text-[8px] font-bold text-slate-400 uppercase mb-0.5">ISBN</p><p className="text-[10px] font-bold font-mono text-slate-700 break-all">{item.isbn}</p></div>}</div>
               <div className="flex flex-wrap gap-1.5">{item.tags?.map((tag, idx) => ( <span key={idx} className="text-[9px] font-medium border border-slate-200 text-slate-600 px-2.5 py-0.5 rounded-full bg-white">{tag}</span> ))}</div>
               <div className="flex gap-2 w-full pt-1">
