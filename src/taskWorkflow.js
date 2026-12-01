@@ -13,10 +13,14 @@ export function getTaskDeadline(task, includeTolerance = true) {
   return includeTolerance ? new Date(deadline.getTime() + (task.deadlineToleranceMs || 0)) : deadline;
 }
 
-function samePic(first, second) {
+export function hasSameTaskPic(first, second) {
+  if (first.picEmployeeId && second.picEmployeeId) return first.picEmployeeId === second.picEmployeeId;
   const firstEmail = normalizePicEmail(first.picEmail);
   const secondEmail = normalizePicEmail(second.picEmail);
-  if (firstEmail && secondEmail) return firstEmail === secondEmail;
+  if (firstEmail && secondEmail) {
+    const firstEmails = new Set([firstEmail, ...(first.picPreviousEmails || [])]);
+    return [secondEmail, ...(second.picPreviousEmails || [])].some(email => firstEmails.has(email));
+  }
   const name = normalizePicName(first.picName);
   return Boolean(name && name === normalizePicName(second.picName));
 }
@@ -24,10 +28,11 @@ function samePic(first, second) {
 export function canChangeTaskStatus(task, user) {
   if (!task || task.isDeleted) return false;
   if (user?.role === 'Admin') return true;
+  if (task.picEmployeeId && user?.employeeId) return task.picEmployeeId === user.employeeId;
   const email = normalizePicEmail(task.picEmail);
-  if (email) return email === normalizePicEmail(user?.email);
+  if (email) return email === normalizePicEmail(user?.email) || user?.previousEmails?.includes(email) || false;
   const name = normalizePicName(task.picName);
-  return Boolean(name && name === normalizePicName(user?.name));
+  return Boolean(name && [user?.name, user?.googleName].some(candidate => name === normalizePicName(candidate)));
 }
 
 export function isActiveUrgent(task) {
@@ -36,7 +41,7 @@ export function isActiveUrgent(task) {
 
 export function getBlockingUrgentTasks(task, urgentTasks) {
   if (!task || task.status === 'Done' || isActiveUrgent(task)) return [];
-  return urgentTasks.filter(urgent => urgent.id !== task.id && samePic(task, urgent));
+  return urgentTasks.filter(urgent => urgent.id !== task.id && hasSameTaskPic(task, urgent));
 }
 
 export function getTaskDisplayPriority(task, urgentTasks) {
@@ -53,12 +58,14 @@ export function updateUrgentWindows(previous, next, now) {
   const limit = getTaskDeadline(next, false)?.getTime() || now;
   const picEmail = normalizePicEmail(next.picEmail);
   const picName = normalizePicName(next.picName);
+  const picEmployeeId = next.picEmployeeId || '';
+  const picPreviousEmails = next.picPreviousEmails || [];
   if (wasOpen && willBeUrgent && activeWindow.limit === limit &&
-      activeWindow.picEmail === picEmail && activeWindow.picName === picName) return windows;
+      hasSameTaskPic(activeWindow, next)) return windows;
 
   const updated = wasOpen ? [...windows.slice(0, -1), { ...activeWindow, endedAt: now }] : windows;
   if (!willBeUrgent) return updated;
-  return [...updated, { startedAt: now, limit, picEmail, picName, endedAt: null }];
+  return [...updated, { startedAt: now, limit, picEmail, picName, picEmployeeId, picPreviousEmails, endedAt: null }];
 }
 
 function mergeIntervals(intervals) {
@@ -78,10 +85,12 @@ function getTolerance(task, windows) {
   const assignments = [...(task.previousPicAssignments || []), {
     picEmail: task.picEmail,
     picName: task.picName,
+    picEmployeeId: task.picEmployeeId,
+    picPreviousEmails: task.picPreviousEmails,
     startedAt: task.picAssignedAt || task.createdAt,
   }];
   const otherUrgent = mergeIntervals(assignments.flatMap(assignment =>
-    windows.filter(window => window.taskId !== task.id && samePic(assignment, window)).map(window => [
+    windows.filter(window => window.taskId !== task.id && hasSameTaskPic(assignment, window)).map(window => [
       Math.max(timestamp(assignment.startedAt), window.startedAt),
       Math.min(done, window.limit, window.endedAt ?? Infinity, timestamp(assignment.endedAt) || Infinity),
     ])));

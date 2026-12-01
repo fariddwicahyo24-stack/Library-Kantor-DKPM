@@ -1,0 +1,49 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isGoogleUser() {
+      return request.auth != null && request.auth.token.email is string &&
+        request.auth.token.email_verified == true && request.auth.token.firebase.sign_in_provider == 'google.com';
+    }
+
+    function email() {
+      return request.auth.token.email.lower();
+    }
+
+    function emailKey(address) {
+      return hashing.sha256(address).toHexString().lower();
+    }
+
+    function isAdmin() {
+      return isGoogleUser() && email() == 'fariddwicahyo24@gmail.com';
+    }
+
+    function activeStaff() {
+      let profile = /databases/$(database)/documents/employees/$(emailKey(email()));
+      return exists(profile) && get(profile).data.active == true && get(profile).data.retiredEmail == false;
+    }
+
+    function canUseApp() {
+      return isAdmin() || (isGoogleUser() && activeStaff());
+    }
+
+    function validEmployee(key) {
+      let employee = request.resource.data;
+      return employee.keys().hasOnly(['id', 'email', 'fullName', 'nickname', 'active', 'previousEmails', 'retiredEmail', 'revision']) &&
+        employee.id is string && employee.email is string && employee.fullName is string && employee.nickname is string &&
+        employee.active is bool && employee.previousEmails is list && employee.retiredEmail is bool && employee.revision is int &&
+        employee.email == employee.email.lower() && key == emailKey(employee.email) &&
+        (!employee.retiredEmail || !employee.active) && (employee.email != 'fariddwicahyo24@gmail.com' || employee.active);
+    }
+
+    match /employees/{key} {
+      allow get: if isAdmin() || (isGoogleUser() && key == emailKey(email()));
+      allow list: if isAdmin();
+      allow create, update: if isAdmin() && validEmployee(key);
+    }
+
+    match /{collection}/{document=**} {
+      allow read, write: if collection != 'employees' && canUseApp();
+    }
+  }
+}

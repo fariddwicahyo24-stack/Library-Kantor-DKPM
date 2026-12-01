@@ -26,6 +26,17 @@ test('status belongs to the assigned account or Admin and supports legacy PIC na
   assert.equal(canChangeTaskStatus({ ...task, picEmail: '' }, { name: ' ayu ' }), true);
 });
 
+test('changing a PIC email keeps task access and Urgent locks with the same employee', () => {
+  const legacy = makeTask('legacy');
+  const employee = { employeeId: 'employee-a', email: 'new@example.com', previousEmails: ['ayu@example.com'] };
+  const linked = makeTask('linked', { picEmployeeId: 'employee-a', picEmail: 'new@example.com', picPreviousEmails: employee.previousEmails });
+  const urgent = changeTask(linked, { isUrgent: true }, '09:00');
+  assert.equal(canChangeTaskStatus(legacy, employee), true);
+  assert.equal(canChangeTaskStatus(linked, employee), true);
+  assert.equal(canChangeTaskStatus(linked, { ...employee, employeeId: 'other-employee' }), false);
+  assert.deepEqual(getBlockingUrgentTasks(legacy, [urgent]), [urgent]);
+});
+
 test('several urgent tasks can run together while regular tasks stay locked until the last release', () => {
   const regular = makeTask('regular', { status: 'In Progress' });
   const first = changeTask(makeTask('first'), { isUrgent: true }, '09:00');

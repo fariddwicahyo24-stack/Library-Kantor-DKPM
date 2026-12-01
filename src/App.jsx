@@ -16,7 +16,7 @@ import {
   GoogleAuthProvider, onAuthStateChanged, signOut, signInWithCredential,
   signInWithCustomToken, signInAnonymously
 } from "firebase/auth";
-import { getFirestore, collection, onSnapshot, addDoc, updateDoc, doc, deleteDoc, query, runTransaction } from "firebase/firestore";
+import { getFirestore, collection, onSnapshot, addDoc, updateDoc, doc, deleteDoc, query, runTransaction, getDocFromServer } from "firebase/firestore";
 import { Capacitor } from "@capacitor/core";
 import { FirebaseAuthentication } from "@capacitor-firebase/authentication";
 
@@ -24,9 +24,13 @@ import { getOverdueTaskPenalty, getTaskPointValue } from './kinerja.js';
 import { downloadRemoteDocument, saveBase64Document } from './deviceFiles.js';
 import { CATALOG_CATEGORIES, normalizeIsbn } from './catalogBookLookup.js';
 import CatalogEntryForm from './CatalogEntryForm.jsx';
+import EmployeeDirectory from './EmployeeDirectory.jsx';
+import {
+  ADMIN_EMAIL, createPerformanceEmployeeLookup, findEmployeeForPic, getEmployeeEmailKey, getEmployeeLabel, getEmployeePic, readEmployee, saveEmployee,
+} from './employeeDirectory.js';
 import { getFirebaseErrorMessage, subscribeServerCollections } from './firestoreSync.js';
 import {
-  TASK_STATUSES, applyTaskDeadlineTolerance, canChangeTaskStatus, getBlockingUrgentTasks,
+  TASK_STATUSES, applyTaskDeadlineTolerance, canChangeTaskStatus, getBlockingUrgentTasks, hasSameTaskPic,
   getTaskDeadline, getTaskDisplayPriority, isActiveUrgent, normalizePicEmail, normalizePicName,
   updateUrgentWindows,
 } from './taskWorkflow.js';
@@ -198,6 +202,10 @@ function DraggableImage({ src, x = 50, y = 50, onChange, mode = 'cover' }) {
 export default function App() {
   const [activeTab, setActiveTab] = useState('tugas'); 
   const [user, setUser] = useState(null); 
+  const [accessPending, setAccessPending] = useState(true);
+  const [accessError, setAccessError] = useState('');
+  const [employeeDirectory, setEmployeeDirectory] = useState({ employees: [], ready: false, error: '' });
+  const isDirectoryAdmin = user?.role === 'Admin' && user?.email === ADMIN_EMAIL;
   const [showNotif, setShowNotif] = useState(false); 
   const [isSyncing, setIsSyncing] = useState(false);
   const [lastSyncTime, setLastSyncTime] = useState(null);
@@ -218,22 +226,8 @@ export default function App() {
 
   // === 1. HOOK AUTHENTICATION ===
   useEffect(() => {
-    const ALLOWED_EMAILS = [
-      "fariddwicahyo24@gmail.com",
-      "hardiansyahrizky386@gmail.com",
-      "kristiana.budi.h12@gmail.com",
-      "irvanranggapratama@gmail.com",
-      "fabiantjb@gmail.com",
-      "fajarriskyy@gmail.com",
-      "dec13790@gmail.com",
-      "riyozein0@gmail.com",
-      "yogichristianto.bsi@gmail.com"
-    ];
-    // Store SHA-256 digests to keep these account addresses out of the public bundle.
-    const ALLOWED_EMAIL_HASHES = [
-      "65e1f14bd30fb875539c465f3ebf78357af10cc3f0bb782c6786edc5f09aed1e",
-      "42c2aee7f6d5dbce493719e2959776c0024c192350052c126bbdb6e74a77e7c4"
-    ];
+    let mounted = true;
+    let stopProfile;
 
     const initAuth = async () => {
       if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
@@ -242,42 +236,78 @@ export default function App() {
     };
     if(isCanvasEnv) initAuth();
 
-    const unsubscribeAuth = onAuthStateChanged(auth, async (currentUser) => {
-      if (currentUser) {
-        if (currentUser.isAnonymous) {
-          const name = 'Admin Preview';
-          const initials = name.split(' ').map(n => n[0]).join('').substring(0, 2).toUpperCase();
-          setUser({ name, initials, uid: currentUser.uid, role: 'Admin', email: currentUser.email || 'preview@local.app' });
-          return;
-        }
+    const unsubscribeAuth = onAuthStateChanged(auth, async currentUser => {
+      stopProfile?.();
+      setUser(null);
+      setAccessPending(Boolean(currentUser));
+      if (!currentUser) return;
+      setAccessError('');
 
-        const userEmail = currentUser.email ? currentUser.email.toLowerCase() : "";
-        let isAllowed = ALLOWED_EMAILS.includes(userEmail);
+      if (isCanvasEnv && currentUser.isAnonymous) {
+        setUser({ name: 'Admin Preview', initials: 'AP', uid: currentUser.uid, role: 'Admin', email: 'preview@local.app' });
+        setAccessPending(false);
+        return;
+      }
 
-        if (!isAllowed && userEmail && globalThis.crypto?.subtle) {
-          const digest = await globalThis.crypto.subtle.digest('SHA-256', new TextEncoder().encode(userEmail));
-          if (auth.currentUser !== currentUser) return;
-          const emailHash = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
-          isAllowed = ALLOWED_EMAIL_HASHES.includes(emailHash);
-        }
-
-        if (isAllowed) {
-          const name = currentUser.displayName || 'Pengguna';
-          const initials = name.split(' ').map(n => n[0]).join('').substring(0, 2).toUpperCase();
-          const userRole = (userEmail === "fariddwicahyo24@gmail.com") ? 'Admin' : 'Staff';
-          setUser({ name, initials, uid: currentUser.uid, role: userRole, email: userEmail });
-        } else {
-          await signOut(auth);
-          setUser(null);
-          alert(`Akses Ditolak: Akun (${userEmail}) tidak terdaftar dalam sistem. Silakan hubungi Administrator.`);
-        }
-      } else {
+      const email = normalizePicEmail(currentUser.email);
+      const current = () => mounted && auth.currentUser === currentUser;
+      let profileRevision;
+      const deny = (message) => {
+        if (!current()) return;
+        stopProfile?.();
         setUser(null);
+        setAccessPending(false);
+        setAccessError(message);
+        void signOut(auth).catch(console.error);
+      };
+      const applyProfile = (snapshot) => {
+        if (!current()) return false;
+        const employee = readEmployee(snapshot);
+        const admin = email === ADMIN_EMAIL;
+        if (!admin && (!employee?.active || employee.retiredEmail)) {
+          deny('Akses akun ini belum aktif. Hubungi Admin.');
+          return false;
+        }
+        const revision = employee?.revision ?? 0;
+        if (profileRevision === revision) return true;
+        profileRevision = revision;
+        const name = employee?.nickname || employee?.fullName || currentUser.displayName || 'Pengguna';
+        const initials = name.split(/\s+/).map(word => word[0]).join('').slice(0, 2).toUpperCase();
+        setUser({ name, initials, uid: currentUser.uid, role: admin ? 'Admin' : 'Staff', email,
+          googleName: currentUser.displayName || '', employeeId: employee?.id, previousEmails: employee?.previousEmails || [] });
+        setAccessPending(false);
+        return true;
+      };
+      if (!email || !currentUser.emailVerified) {
+        deny('Gunakan akun Google dengan email yang sudah terverifikasi.');
+        return;
+      }
+      try {
+        const profile = getDoc('employees', await getEmployeeEmailKey(email));
+        if (!current() || !applyProfile(await getDocFromServer(profile))) return;
+        stopProfile = onSnapshot(profile, { includeMetadataChanges: true }, snapshot => {
+          if (!snapshot.metadata.fromCache && !snapshot.metadata.hasPendingWrites) applyProfile(snapshot);
+        }, error => deny(getFirebaseErrorMessage(error)));
+      } catch (error) {
+        deny(getFirebaseErrorMessage(error));
       }
     });
 
-    return () => unsubscribeAuth();
+    return () => { mounted = false; stopProfile?.(); unsubscribeAuth(); };
   }, []);
+
+  useEffect(() => {
+    if (!isDirectoryAdmin) {
+      setEmployeeDirectory({ employees: [], ready: false, error: '' });
+      return;
+    }
+    return onSnapshot(getCol('employees'), { includeMetadataChanges: true }, snapshot => {
+      if (snapshot.metadata.fromCache || snapshot.metadata.hasPendingWrites) return;
+      const employees = snapshot.docs.map(readEmployee).filter(employee => !employee.retiredEmail)
+        .sort((a, b) => getEmployeeLabel(a).localeCompare(getEmployeeLabel(b), 'id'));
+      setEmployeeDirectory({ employees, ready: true, error: '' });
+    }, error => setEmployeeDirectory({ employees: [], ready: false, error: getFirebaseErrorMessage(error) }));
+  }, [isDirectoryAdmin, syncAttempt]);
 
   // === 2. HOOK FIRESTORE DATA (REALTIME) ===
   useEffect(() => {
@@ -453,7 +483,7 @@ export default function App() {
   ];
 
   // === 6. RENDER UTAMA ===
-  if (!user) return <LoginScreen />;
+  if (!user) return <LoginScreen accessPending={accessPending} accessError={accessError} />;
 
   return (
     <div className="min-h-[100dvh] bg-slate-100 font-sans text-slate-800">
@@ -591,7 +621,7 @@ export default function App() {
             <BerandaView userName={user.name} tasks={tasks} activities={activities} />
           </div>
           <div className={activeTab === 'tugas' ? 'block' : 'hidden'}>
-            <TugasView databaseProyek={databaseProyek} user={user} tasks={tasks} handleAddActivity={handleAddActivity} currentYear={currentYear} />
+            <TugasView databaseProyek={databaseProyek} user={user} tasks={tasks} employeeDirectory={employeeDirectory} handleAddActivity={handleAddActivity} currentYear={currentYear} />
           </div>
           <div className={activeTab === 'survei' ? 'block' : 'hidden'}>
             <SurveiView title="Survei & Setup Proyek" databaseProyek={databaseProyek} handleAddActivity={handleAddActivity} />
@@ -606,7 +636,8 @@ export default function App() {
             <FormulirView user={user} forms={forms} handleAddActivity={handleAddActivity} />
           </div>
           <div className={activeTab === 'kinerja' ? 'block' : 'hidden'}>
-            <KinerjaView tasks={tasks} catalogLoans={catalogLoans} currentYear={currentYear} handleAddActivity={handleAddActivity} />
+            <KinerjaView tasks={tasks} catalogLoans={catalogLoans} currentYear={currentYear} handleAddActivity={handleAddActivity}
+              employeeDirectory={employeeDirectory} onSaveEmployee={isDirectoryAdmin ? change => saveEmployee(db, getCol('employees'), user, change) : null} />
           </div>
         </main>
 
@@ -695,7 +726,7 @@ function BerandaView({ userName, tasks, activities }) {
 // Keep the tracker in the tasks collection so task writes and priority changes can commit together.
 const TASK_URGENCY_TRACKER_ID = '_dkpm_task_urgency';
 
-function changeTask(taskId, getChanges) {
+function changeTask(taskId, getChanges, assignee = null) {
   const taskRef = taskId ? getDoc('tasks', taskId) : doc(getCol('tasks'));
   const trackerRef = getDoc('tasks', TASK_URGENCY_TRACKER_ID);
 
@@ -703,6 +734,12 @@ function changeTask(taskId, getChanges) {
     const [taskSnapshot, tracker] = await Promise.all([transaction.get(taskRef), transaction.get(trackerRef)]);
     if (taskId && (!taskSnapshot.exists() || taskSnapshot.data().isDeleted)) {
       throw new Error('Tugas sudah dihapus atau tidak tersedia.');
+    }
+    if (assignee) {
+      const profile = readEmployee(await transaction.get(getDoc('employees', assignee.emailKey)));
+      if (!profile?.active || profile.retiredEmail || profile.id !== assignee.id || profile.revision !== assignee.revision) {
+        throw new Error('Data PIC sudah berubah. Pilih kembali karyawan yang aktif.');
+      }
     }
 
     const current = taskSnapshot.exists() ? { ...taskSnapshot.data(), id: taskRef.id } : null;
@@ -743,7 +780,7 @@ function ensureTaskStatusAccess(task, user) {
 }
 
 const emptyTaskForm = {
-  title: '', project: '', date: '', time: '', picName: '', picEmail: '', desc: '', points: 0, isUrgent: false,
+  title: '', project: '', date: '', time: '', picName: '', picEmail: '', picEmployeeId: '', picPreviousEmails: [], desc: '', points: 0, isUrgent: false,
 };
 
 const taskDeadlineFormatter = new Intl.DateTimeFormat('id-ID', {
@@ -763,7 +800,7 @@ function formatDeadlineTolerance(milliseconds) {
   return `${deadlineToleranceFormatter.format(milliseconds / 3600000)} jam`;
 }
 
-function TugasView({ databaseProyek, user, tasks, handleAddActivity, currentYear }) {
+function TugasView({ databaseProyek, user, tasks, employeeDirectory, handleAddActivity, currentYear }) {
   const [isAddingTask, setIsAddingTask] = useState(false);
   const [editingTaskData, setEditingTaskData] = useState(null); 
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -781,9 +818,9 @@ function TugasView({ databaseProyek, user, tasks, handleAddActivity, currentYear
   const [selectedProof, setSelectedProof] = useState(null);
   const uploadedProof = useRef(null);
 
-  const uniquePICs = [...new Set(tasks.map(t => t.picName).filter(name => name && name.trim() !== ""))];
-  
   const [newTask, setNewTask] = useState(emptyTaskForm);
+  const activeEmployees = employeeDirectory.employees.filter(employee => employee.active);
+  const selectedAssignee = activeEmployees.find(employee => employee.id === newTask.picEmployeeId);
   const activeUrgentTasks = tasks.filter(isActiveUrgent);
   const editingTask = editingTaskData && tasks.find(task => task.id === editingTaskData.id);
   const editBlocked = editingTaskData && (!editingTask || getBlockingUrgentTasks(editingTask, activeUrgentTasks).length > 0);
@@ -800,9 +837,14 @@ function TugasView({ databaseProyek, user, tasks, handleAddActivity, currentYear
 
   const handleOpenEditForm = (task) => {
     if(user.role !== 'Admin') return alert("Hanya Admin yang dapat mengedit tugas.");
+    const employee = findEmployeeForPic(activeEmployees, task);
+    const existingPic = {
+      picName: task.picName || '', picEmail: normalizePicEmail(task.picEmail),
+      picEmployeeId: task.picEmployeeId || '', picPreviousEmails: task.picPreviousEmails || [],
+    };
     setNewTask({
       title: task.title || '', project: task.project || '', date: task.date || '', time: task.time || '',
-      picName: task.picName || '', picEmail: normalizePicEmail(task.picEmail), desc: task.desc || '',
+      ...(employee ? getEmployeePic(employee) : existingPic), desc: task.desc || '',
       points: task.points || 0, isUrgent: isActiveUrgent(task),
     });
     setEditingTaskData(task);
@@ -811,33 +853,34 @@ function TugasView({ databaseProyek, user, tasks, handleAddActivity, currentYear
 
   const handleSaveTask = async () => {
     if (user.role !== 'Admin' || editBlocked) return;
-    const picName = newTask.picName.trim();
-    const picEmail = normalizePicEmail(newTask.picEmail);
+    if (!selectedAssignee && (!editingTaskData || (newTask.picEmployeeId && newTask.picEmployeeId !== editingTaskData.picEmployeeId))) {
+      return alert('Pilih karyawan aktif sebagai PIC.');
+    }
+    const pic = selectedAssignee ? getEmployeePic(selectedAssignee) : {
+      picName: editingTaskData.picName || '', picEmail: normalizePicEmail(editingTaskData.picEmail),
+      picEmployeeId: editingTaskData.picEmployeeId || '', picPreviousEmails: editingTaskData.picPreviousEmails || [],
+    };
+    const { picName } = pic;
     if (!newTask.title || !newTask.project || !newTask.date || !newTask.time || !picName) {
       return alert('Judul, Proyek, Tanggal, Waktu, dan Nama PIC wajib diisi!');
-    }
-    if ((!editingTaskData || editingTaskData.picEmail || picEmail) && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(picEmail)) {
-      return alert('Masukkan alamat email akun Google PIC yang valid.');
     }
     setIsSubmitting(true);
     try {
       await changeTask(editingTaskData?.id, (current, urgentTasks) => {
         const priorityChanged = !current || newTask.isUrgent !== isActiveUrgent(editingTaskData);
         const isUrgent = current?.status !== 'Done' && (priorityChanged ? newTask.isUrgent : isActiveUrgent(current));
-        const fields = { ...newTask, picName, picEmail, isUrgent };
+        const fields = { ...newTask, ...pic, isUrgent };
         const now = new Date().toISOString();
         if (!current) return { ...fields, status: 'To Do', doneAt: null, proofUrl: null, isDeleted: false, createdAt: now };
         ensureTaskUnlocked(current, urgentTasks);
-        const currentEmail = normalizePicEmail(current.picEmail);
-        const changedPic = currentEmail && picEmail ? currentEmail !== picEmail
-          : normalizePicName(current.picName) !== normalizePicName(picName);
-        if (!changedPic) return fields;
+        if (hasSameTaskPic(current, pic)) return fields;
         const previousAssignment = {
-          picEmail: currentEmail, picName: current.picName || '',
+          picEmail: normalizePicEmail(current.picEmail), picName: current.picName || '',
+          picEmployeeId: current.picEmployeeId || '', picPreviousEmails: current.picPreviousEmails || [],
           startedAt: current.picAssignedAt || current.createdAt || '', endedAt: now,
         };
         return { ...fields, picAssignedAt: now, previousPicAssignments: [...(current.previousPicAssignments || []), previousAssignment] };
-      });
+      }, selectedAssignee);
       handleAddActivity(editingTaskData ? `Mengedit tugas "${newTask.title}" untuk ${picName}`
         : `Assign tugas baru "${newTask.title}" ke ${picName}`, editingTaskData ? 'Edit2' : 'CalendarCheck', 'text-orange-500', 'bg-orange-50');
       setIsAddingTask(false);
@@ -1057,31 +1100,32 @@ function TugasView({ databaseProyek, user, tasks, handleAddActivity, currentYear
           </div>
           <div className="grid grid-cols-2 gap-3">
             <div>
-              <label className="block text-[11px] font-bold text-slate-500 mb-1.5 uppercase">4. Nama PIC (Assign Ke)</label>
+              <label htmlFor="task-assignee" className="block text-[11px] font-bold text-slate-500 mb-1.5 uppercase">4. PIC tugas</label>
               <div className="relative">
-                <User className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" size={16} />
-                <input type="text" list="pic-history-list" placeholder="Pilih atau ketik..." value={newTask.picName} onChange={e => {
-                  const name = e.target.value;
-                  const knownEmails = new Set(tasks.filter(task => normalizePicName(task.picName) === normalizePicName(name))
-                    .map(task => normalizePicEmail(task.picEmail)).filter(Boolean));
-                  setNewTask({ ...newTask, picName: name, picEmail: knownEmails.size === 1 ? [...knownEmails][0] : '' });
-                }} className="w-full pl-9 p-3 bg-slate-50 border border-slate-200 rounded-xl text-sm outline-none focus:ring-2 focus:ring-orange-500" />
-                <datalist id="pic-history-list">
-                  {uniquePICs.map((name, idx) => <option key={idx} value={name} />)}
-                </datalist>
+                <User className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" size={16} />
+                <select id="task-assignee" value={selectedAssignee?.id || ''} disabled={!employeeDirectory.ready}
+                  onChange={event => {
+                    const employee = activeEmployees.find(item => item.id === event.target.value);
+                    setNewTask({ ...newTask, ...(employee ? getEmployeePic(employee) : {
+                      picName: editingTaskData?.picName || '', picEmail: editingTaskData?.picEmail || '',
+                      picEmployeeId: editingTaskData?.picEmployeeId || '', picPreviousEmails: editingTaskData?.picPreviousEmails || [],
+                    }) });
+                  }} className="w-full pl-9 p-3 bg-slate-50 border border-slate-200 rounded-xl text-sm outline-none focus:ring-2 focus:ring-orange-500 disabled:opacity-50">
+                  <option value="" disabled={!editingTaskData}>{editingTaskData ? `Pertahankan PIC: ${editingTaskData.picName}` : 'Pilih karyawan'}</option>
+                  {activeEmployees.map(employee => <option key={employee.id} value={employee.id}>
+                    {getEmployeeLabel(employee)}{employee.nickname && employee.fullName && employee.nickname !== employee.fullName ? ` · ${employee.fullName}` : ''}
+                  </option>)}
+                </select>
               </div>
+              {(selectedAssignee?.email || editingTaskData?.picEmail) && <p className="mt-1 break-all text-xs text-slate-600">{selectedAssignee?.email || editingTaskData.picEmail}</p>}
+              {!employeeDirectory.ready && !editingTaskData && <p className="mt-1 text-xs text-slate-600">{employeeDirectory.error || 'Memuat daftar karyawan…'}</p>}
+              {employeeDirectory.ready && !activeEmployees.length && <p className="mt-1 text-xs text-slate-600">Tambahkan karyawan melalui tab Kinerja.</p>}
             </div>
             <div>
               <label className="block text-[11px] font-bold text-slate-500 mb-1.5 uppercase">Skor Poin Kinerja</label>
               <input type="number" value={newTask.points || ''} onChange={e => setNewTask({...newTask, points: parseInt(e.target.value) || 0})} className="w-full p-3 bg-slate-50 border border-slate-200 rounded-xl text-sm outline-none focus:ring-2 focus:ring-orange-500" placeholder="Cth: 10" />
             </div>
           </div>
-          <label className="block">
-            <span className="block text-[11px] font-bold text-slate-500 mb-1.5 uppercase">Email akun Google PIC</span>
-            <input type="email" value={newTask.picEmail} onChange={e => setNewTask({ ...newTask, picEmail: e.target.value })}
-              placeholder="Email yang dipakai untuk login" required={!editingTaskData}
-              className="w-full p-3 bg-slate-50 border border-slate-200 rounded-xl text-sm outline-none focus:ring-2 focus:ring-orange-500" />
-          </label>
           {editingTask?.status !== 'Done' && (
             <label className="flex items-start gap-3 rounded-xl border border-red-200 bg-red-50 p-3 text-red-800 cursor-pointer">
               <input type="checkbox" checked={newTask.isUrgent} onChange={e => setNewTask({ ...newTask, isUrgent: e.target.checked })}
@@ -1100,7 +1144,7 @@ function TugasView({ databaseProyek, user, tasks, handleAddActivity, currentYear
           </div>
           <div className="flex gap-2 pt-3">
             <button disabled={isSubmitting} onClick={() => setIsAddingTask(false)} className="flex-1 bg-slate-100 text-slate-700 font-bold py-3.5 rounded-xl text-sm hover:bg-slate-200 transition-all disabled:opacity-50">Batal</button>
-            <button disabled={isSubmitting} onClick={handleSaveTask} className="flex-1 bg-orange-600 text-white font-bold py-3.5 rounded-xl text-sm shadow-md hover:bg-orange-700 transition-all disabled:opacity-50">
+            <button disabled={isSubmitting || (!editingTaskData && !selectedAssignee)} onClick={handleSaveTask} className="flex-1 bg-orange-600 text-white font-bold py-3.5 rounded-xl text-sm shadow-md hover:bg-orange-700 transition-all disabled:opacity-50">
               {isSubmitting ? 'Menyimpan...' : (editingTaskData ? 'Perbarui' : 'Simpan Tugas')}
             </button>
           </div>
@@ -1363,10 +1407,11 @@ function TugasView({ databaseProyek, user, tasks, handleAddActivity, currentYear
 }
 
 /* ================= KOMPONEN KINERJA VIEW ================= */
-function KinerjaView({ tasks, catalogLoans, currentYear, handleAddActivity }) {
+function KinerjaView({ tasks, catalogLoans, currentYear, handleAddActivity, employeeDirectory, onSaveEmployee }) {
   const [selectedYear, setSelectedYear] = useState(currentYear);
   const [isExporting, setIsExporting] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(0);
+  const findPerformanceEmployee = useMemo(() => createPerformanceEmployeeLookup(employeeDirectory.employees, tasks), [employeeDirectory.employees, tasks]);
 
   const yearlyTasksForKinerja = tasks.filter(task => {
     // FIX 1: Pengecualian tugas yang telah dihapus (diarsip/isDeleted = true)
@@ -1380,19 +1425,20 @@ function KinerjaView({ tasks, catalogLoans, currentYear, handleAddActivity }) {
   });
 
   const calculateKinerja = () => {
-    const stats = {};
-    const ensurePic = (name) => {
-      const pic = name?.trim();
-      if (!pic) return null;
-      if (!stats[pic]) stats[pic] = { name: pic, score: 100, onTime: 0, late: 0, activeLate: 0, tasksList: [], overdueLoans: [], totalActiveTaskPenalty: 0, totalCatalogPenaltyDays: 0 };
-      return pic;
+    const stats = Object.create(null);
+    const ensurePic = (record) => {
+      const { id, name } = findPerformanceEmployee(record);
+      if (!name) return null;
+      const key = id || `name:${normalizePicName(name)}`;
+      if (!stats[key]) stats[key] = { key, name, score: 100, onTime: 0, late: 0, activeLate: 0, tasksList: [], overdueLoans: [], totalActiveTaskPenalty: 0, totalCatalogPenaltyDays: 0 };
+      return key;
     };
     yearlyTasksForKinerja.forEach(task => {
-      const pic = ensurePic(task.picName);
+      const pic = ensurePic(task);
       if (pic) stats[pic].tasksList.push(task);
     });
     overdueCatalogLoans.forEach(loan => {
-      const pic = ensurePic(loan.picName);
+      const pic = ensurePic(loan);
       if (pic) stats[pic].overdueLoans.push(loan);
     });
 
@@ -1502,6 +1548,8 @@ function KinerjaView({ tasks, catalogLoans, currentYear, handleAddActivity }) {
         </button>
       </div>
 
+      {onSaveEmployee && <EmployeeDirectory directory={employeeDirectory} onSave={onSaveEmployee} />}
+
       <div className="bg-orange-50 border border-orange-100 rounded-2xl p-3 flex gap-3">
         <AlertTriangle size={16} className="text-orange-500 shrink-0 mt-0.5" />
         <p className="text-[10px] text-orange-800 leading-relaxed font-medium">
@@ -1522,7 +1570,7 @@ function KinerjaView({ tasks, catalogLoans, currentYear, handleAddActivity }) {
             else if (emp.score < 90) { colorTheme = 'text-yellow-600 bg-yellow-50 border-yellow-200'; barColor = 'bg-yellow-500'; }
 
             return (
-              <div key={emp.name} className="bg-white rounded-2xl shadow-sm border border-slate-200 p-4 relative overflow-hidden group">
+              <div key={emp.key} className="bg-white rounded-2xl shadow-sm border border-slate-200 p-4 relative overflow-hidden group">
                 <div className="absolute top-0 right-0 bg-slate-100 text-slate-400 text-[10px] font-black px-3 py-1 rounded-bl-xl">#{index + 1}</div>
                 <div className="flex items-center gap-4">
                   <div className="w-12 h-12 rounded-full bg-slate-100 border-2 border-white shadow-sm flex items-center justify-center text-slate-700 font-black text-lg shrink-0">
@@ -2435,7 +2483,7 @@ function FormulirView({ user, forms, handleAddActivity }) {
 }
 
 /* ================= KOMPONEN HALAMAN LOGIN ================= */
-function LoginScreen() {
+function LoginScreen({ accessPending, accessError }) {
   const handleGoogleLogin = async () => {
     try {
       if (Capacitor.isNativePlatform()) {
@@ -2486,11 +2534,12 @@ function LoginScreen() {
           <div className="w-full max-w-md bg-slate-50 p-6 rounded-3xl border border-slate-100">
             <h2 className="text-sm font-bold text-slate-700 mb-4">Akses Terbatas</h2>
             <p className="text-xs text-slate-500 mb-6">Silakan login menggunakan akun Google perusahaan Anda untuk melanjutkan.</p>
-            <button onClick={handleGoogleLogin} className="w-full bg-white border border-slate-200 text-slate-700 font-bold py-3.5 rounded-xl shadow-sm hover:bg-slate-50 active:scale-95 transition-all flex items-center justify-center gap-3">
+            {accessError && <p role="alert" className="mb-4 text-sm text-red-700">{accessError}</p>}
+            <button onClick={handleGoogleLogin} disabled={accessPending} className="w-full bg-white border border-slate-200 text-slate-700 font-bold py-3.5 rounded-xl shadow-sm hover:bg-slate-50 active:scale-95 transition-all flex items-center justify-center gap-3 disabled:opacity-60">
               <svg className="w-5 h-5" viewBox="0 0 24 24">
                 <path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"/><path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"/><path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z"/><path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z"/>
               </svg>
-              Login dengan Google
+              {accessPending ? 'Memeriksa akses…' : 'Login dengan Google'}
             </button>
           </div>
         </div>
