@@ -222,6 +222,8 @@ export default function App() {
       "riyozein0@gmail.com",
       "yogichristianto.bsi@gmail.com"
     ];
+    // Store the SHA-256 digest to keep the account address out of the public bundle.
+    const ALLOWED_EMAIL_HASH = "65e1f14bd30fb875539c465f3ebf78357af10cc3f0bb782c6786edc5f09aed1e";
 
     const initAuth = async () => {
       if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
@@ -240,8 +242,16 @@ export default function App() {
         }
 
         const userEmail = currentUser.email ? currentUser.email.toLowerCase() : "";
+        let isAllowed = ALLOWED_EMAILS.includes(userEmail);
 
-        if (ALLOWED_EMAILS.includes(userEmail)) {
+        if (!isAllowed && userEmail && globalThis.crypto?.subtle) {
+          const digest = await globalThis.crypto.subtle.digest('SHA-256', new TextEncoder().encode(userEmail));
+          if (auth.currentUser !== currentUser) return;
+          const emailHash = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
+          isAllowed = emailHash === ALLOWED_EMAIL_HASH;
+        }
+
+        if (isAllowed) {
           const name = currentUser.displayName || 'Pengguna';
           const initials = name.split(' ').map(n => n[0]).join('').substring(0, 2).toUpperCase();
           const userRole = (userEmail === "fariddwicahyo24@gmail.com") ? 'Admin' : 'Staff';
