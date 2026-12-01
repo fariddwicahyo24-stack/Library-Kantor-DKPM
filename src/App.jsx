@@ -229,8 +229,11 @@ export default function App() {
       "riyozein0@gmail.com",
       "yogichristianto.bsi@gmail.com"
     ];
-    // Store the SHA-256 digest to keep the account address out of the public bundle.
-    const ALLOWED_EMAIL_HASH = "65e1f14bd30fb875539c465f3ebf78357af10cc3f0bb782c6786edc5f09aed1e";
+    // Store SHA-256 digests to keep these account addresses out of the public bundle.
+    const ALLOWED_EMAIL_HASHES = [
+      "65e1f14bd30fb875539c465f3ebf78357af10cc3f0bb782c6786edc5f09aed1e",
+      "42c2aee7f6d5dbce493719e2959776c0024c192350052c126bbdb6e74a77e7c4"
+    ];
 
     const initAuth = async () => {
       if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
@@ -255,7 +258,7 @@ export default function App() {
           const digest = await globalThis.crypto.subtle.digest('SHA-256', new TextEncoder().encode(userEmail));
           if (auth.currentUser !== currentUser) return;
           const emailHash = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
-          isAllowed = emailHash === ALLOWED_EMAIL_HASH;
+          isAllowed = ALLOWED_EMAIL_HASHES.includes(emailHash);
         }
 
         if (isAllowed) {
