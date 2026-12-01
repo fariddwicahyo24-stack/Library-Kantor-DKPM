@@ -1,3 +1,5 @@
+import { getTaskDeadline } from './taskWorkflow.js';
+
 const MILLISECONDS_PER_DAY = 1000 * 60 * 60 * 24;
 
 export function getTaskPointValue(task) {
@@ -10,10 +12,10 @@ export function getOverdueTaskPenalty(task, now = new Date()) {
 
   if (!task?.date || task.status === 'Done') return emptyPenalty;
 
-  const deadline = new Date(`${task.date}T${task.time || '23:59'}:00`);
+  const deadline = getTaskDeadline(task);
   const currentTime = now instanceof Date ? now : new Date(now);
 
-  if (Number.isNaN(deadline.getTime()) || Number.isNaN(currentTime.getTime()) || currentTime <= deadline) {
+  if (!deadline || Number.isNaN(currentTime.getTime()) || currentTime <= deadline) {
     return emptyPenalty;
   }
 

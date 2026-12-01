@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { 
   Home, CalendarCheck, Camera, FolderOpen, TrendingUp, UploadCloud, 
   Plus, CheckCircle2, Clock, Search, Bell, X, Image as ImageIcon, 
@@ -6,6 +6,7 @@ import {
   FolderPlus, File, History, Phone, MapPin, AlignLeft, Download, 
   ExternalLink, AlertCircle, Filter, ArrowUpDown, LogOut, Laptop, Cloud,
   Move, Trash2, Award, TrendingDown, Archive, CalendarDays, RefreshCw, Link as LinkIcon,
+  ChevronDown, Lock, Play, Siren,
 } from 'lucide-react';
 
 // === 1. FIREBASE CONFIGURATION & INITIALIZATION ===
@@ -15,7 +16,7 @@ import {
   GoogleAuthProvider, onAuthStateChanged, signOut, signInWithCredential,
   signInWithCustomToken, signInAnonymously
 } from "firebase/auth";
-import { getFirestore, collection, onSnapshot, addDoc, updateDoc, doc, deleteDoc, query } from "firebase/firestore";
+import { getFirestore, collection, onSnapshot, addDoc, updateDoc, doc, deleteDoc, query, runTransaction } from "firebase/firestore";
 import { Capacitor } from "@capacitor/core";
 import { FirebaseAuthentication } from "@capacitor-firebase/authentication";
 
@@ -24,6 +25,11 @@ import { downloadRemoteDocument, saveBase64Document } from './deviceFiles.js';
 import { CATALOG_CATEGORIES, normalizeIsbn } from './catalogBookLookup.js';
 import CatalogEntryForm from './CatalogEntryForm.jsx';
 import { getFirebaseErrorMessage, subscribeServerCollections } from './firestoreSync.js';
+import {
+  TASK_STATUSES, applyTaskDeadlineTolerance, canChangeTaskStatus, getBlockingUrgentTasks,
+  getTaskDeadline, getTaskDisplayPriority, isActiveUrgent, normalizePicEmail, normalizePicName,
+  updateUrgentWindows,
+} from './taskWorkflow.js';
 import {
   addNotificationNavigationListener,
   initializeNativeNotifications,
@@ -202,7 +208,8 @@ export default function App() {
   const knownActivityIds = useRef(null);
 
   const [databaseProyek, setDatabaseProyek] = useState([]);
-  const [tasks, setTasks] = useState([]);
+  const [storedTasks, setTasks] = useState([]);
+  const tasks = useMemo(() => applyTaskDeadlineTolerance(storedTasks), [storedTasks]);
   const [activities, setActivities] = useState([]);
   const [catalogItems, setCatalogItems] = useState([]);
   const [catalogLoans, setCatalogLoans] = useState([]);
@@ -289,7 +296,9 @@ export default function App() {
     const subscribe = (name, onData) => sources.push({ ref: query(getCol(name)), onData });
     subscribe('projects', (snapshot) => setDatabaseProyek(snapshot.docs.map(doc => doc.data().name)));
     subscribe('tasks', (snapshot) => {
-      const taskData = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+      const taskData = snapshot.docs
+        .filter(doc => doc.id !== TASK_URGENCY_TRACKER_ID)
+        .map(doc => ({ ...doc.data(), id: doc.id }));
       const currentIds = new Set(taskData.map(task => task.id));
       if (knownTaskIds.current) {
         taskData
@@ -362,7 +371,9 @@ export default function App() {
   const deadlineTasks = tasks.filter(t => {
     if (t.status === 'Done' || t.isDeleted) return false;
     const today = new Date(); today.setHours(0,0,0,0);
-    const taskDate = new Date(t.date); taskDate.setHours(0,0,0,0);
+    const taskDate = getTaskDeadline(t);
+    if (!taskDate) return false;
+    taskDate.setHours(0,0,0,0);
     const diffDays = Math.ceil((taskDate - today) / (1000 * 60 * 60 * 24));
     return diffDays >= 0 && diffDays <= 3;
   });
@@ -522,8 +533,7 @@ export default function App() {
                             <p className="text-[9px] text-rose-700 truncate">{t.project} • PIC: <b className="font-bold">{t.picName}</b></p>
                           </div>
                           <div className="text-right shrink-0 bg-white px-2 py-1.5 rounded-lg shadow-sm border border-rose-100">
-                            <p className="text-[10px] font-black text-rose-800">{new Date(t.date).toLocaleDateString('id-ID', {day:'numeric', month:'short'})}</p>
-                            <p className="text-[8px] font-bold text-rose-500 uppercase tracking-wider">{t.time}</p>
+                            <p className="text-[10px] font-black text-rose-800">{formatTaskDeadline(t)}</p>
                           </div>
                         </div>
                       ))}
@@ -623,7 +633,9 @@ function BerandaView({ userName, tasks, activities }) {
   const deadlineTasksCount = tasks.filter(t => {
     if (t.status === 'Done' || t.isDeleted) return false;
     const today = new Date(); today.setHours(0,0,0,0);
-    const taskDate = new Date(t.date); taskDate.setHours(0,0,0,0);
+    const taskDate = getTaskDeadline(t);
+    if (!taskDate) return false;
+    taskDate.setHours(0,0,0,0);
     const diffDays = Math.ceil((taskDate - today) / (1000 * 60 * 60 * 24));
     return diffDays >= 0 && diffDays <= 3;
   }).length;
@@ -677,6 +689,77 @@ function BerandaView({ userName, tasks, activities }) {
 }
 
 /* ================= KOMPONEN TUGAS VIEW ================= */
+// Keep the tracker in the tasks collection so task writes and priority changes can commit together.
+const TASK_URGENCY_TRACKER_ID = '_dkpm_task_urgency';
+
+function changeTask(taskId, getChanges) {
+  const taskRef = taskId ? getDoc('tasks', taskId) : doc(getCol('tasks'));
+  const trackerRef = getDoc('tasks', TASK_URGENCY_TRACKER_ID);
+
+  return runTransaction(db, async transaction => {
+    const [taskSnapshot, tracker] = await Promise.all([transaction.get(taskRef), transaction.get(trackerRef)]);
+    if (taskId && (!taskSnapshot.exists() || taskSnapshot.data().isDeleted)) {
+      throw new Error('Tugas sudah dihapus atau tidak tersedia.');
+    }
+
+    const current = taskSnapshot.exists() ? { ...taskSnapshot.data(), id: taskRef.id } : null;
+    const urgentIds = tracker.data()?.taskIds || [];
+    const urgentSnapshots = await Promise.all(urgentIds.filter(id => id !== taskRef.id)
+      .map(id => transaction.get(getDoc('tasks', id))));
+    const urgentTasks = urgentSnapshots.map(snapshot => ({ ...snapshot.data(), id: snapshot.id }))
+      .filter(isActiveUrgent);
+    const changes = getChanges(current, urgentTasks);
+    if (!changes) return current;
+
+    const next = { ...current, ...changes, id: taskRef.id };
+    const windows = updateUrgentWindows(current, next, Date.now());
+    const update = windows.length && windows !== current?.urgentWindows
+      ? { ...changes, urgentWindows: windows }
+      : changes;
+    if (current) transaction.update(taskRef, update);
+    else transaction.set(taskRef, update);
+
+    const nextUrgentIds = urgentTasks.map(task => task.id);
+    if (isActiveUrgent(next)) nextUrgentIds.push(taskRef.id);
+    if (nextUrgentIds.length !== urgentIds.length || nextUrgentIds.some(id => !urgentIds.includes(id))) {
+      // Older app versions already omit archived records from task views and notifications.
+      transaction.set(trackerRef, { isDeleted: true, taskIds: nextUrgentIds });
+    }
+    return next;
+  });
+}
+
+function ensureTaskUnlocked(task, urgentTasks) {
+  if (getBlockingUrgentTasks(task, urgentTasks).length) {
+    throw new Error('Tugas terkunci selama PIC masih memiliki tugas Urgent aktif.');
+  }
+}
+
+function ensureTaskStatusAccess(task, user) {
+  if (!canChangeTaskStatus(task, user)) throw new Error('Status hanya bisa diubah oleh PIC atau Admin.');
+}
+
+const emptyTaskForm = {
+  title: '', project: '', date: '', time: '', picName: '', picEmail: '', desc: '', points: 0, isUrgent: false,
+};
+
+const taskDeadlineFormatter = new Intl.DateTimeFormat('id-ID', {
+  day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit',
+});
+
+function formatTaskDeadline(task, includeTolerance = true) {
+  const deadline = getTaskDeadline(task, includeTolerance);
+  return deadline ? taskDeadlineFormatter.format(deadline) : '—';
+}
+
+const deadlineToleranceFormatter = new Intl.NumberFormat('id-ID', { maximumFractionDigits: 1 });
+
+function formatDeadlineTolerance(milliseconds) {
+  if (milliseconds < 60000) return '< 1 menit';
+  if (milliseconds < 3600000) return `${deadlineToleranceFormatter.format(milliseconds / 60000)} menit`;
+  return `${deadlineToleranceFormatter.format(milliseconds / 3600000)} jam`;
+}
+
 function TugasView({ databaseProyek, user, tasks, handleAddActivity, currentYear }) {
   const [isAddingTask, setIsAddingTask] = useState(false);
   const [editingTaskData, setEditingTaskData] = useState(null); 
@@ -685,107 +768,167 @@ function TugasView({ databaseProyek, user, tasks, handleAddActivity, currentYear
   const [isExporting, setIsExporting] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(0);
   const [taskStatusFilter, setTaskStatusFilter] = useState('All');
+  const [taskPicFilter, setTaskPicFilter] = useState('');
   const [taskSort, setTaskSort] = useState('date-asc');
+  const [pendingTaskId, setPendingTaskId] = useState(null);
 
   const [proofModal, setProofModal] = useState({ isOpen: false, task: null });
   const [deleteConfirm, setDeleteConfirm] = useState(null);
   const proofFileInput = useRef(null);
   const [selectedProof, setSelectedProof] = useState(null);
+  const uploadedProof = useRef(null);
 
   const uniquePICs = [...new Set(tasks.map(t => t.picName).filter(name => name && name.trim() !== ""))];
   
-  const [newTask, setNewTask] = useState({ title: '', project: '', date: '', time: '', location: '', picName: '', picContact: '', desc: '', points: 0 });
+  const [newTask, setNewTask] = useState(emptyTaskForm);
+  const activeUrgentTasks = tasks.filter(isActiveUrgent);
+  const editingTask = editingTaskData && tasks.find(task => task.id === editingTaskData.id);
+  const editBlocked = editingTaskData && (!editingTask || getBlockingUrgentTasks(editingTask, activeUrgentTasks).length > 0);
+  const proofTask = proofModal.task && tasks.find(task => task.id === proofModal.task.id);
+  const proofBlocked = proofModal.isOpen && (proofTask?.status === 'Done' || !canChangeTaskStatus(proofTask, user) ||
+    getBlockingUrgentTasks(proofTask, activeUrgentTasks).length > 0);
 
   const handleOpenAddForm = () => {
     if(user.role !== 'Admin') return alert("Hanya Admin yang dapat membuat tugas.");
-    setNewTask({title: '', project: '', date: '', time: '', location: '', picName: '', picContact: '', desc: '', points: 0});
+    setNewTask(emptyTaskForm);
     setEditingTaskData(null);
     setIsAddingTask(true);
   };
 
   const handleOpenEditForm = (task) => {
     if(user.role !== 'Admin') return alert("Hanya Admin yang dapat mengedit tugas.");
-    setNewTask({...task, points: task.points || 0});
+    setNewTask({
+      title: task.title || '', project: task.project || '', date: task.date || '', time: task.time || '',
+      picName: task.picName || '', picEmail: normalizePicEmail(task.picEmail), desc: task.desc || '',
+      points: task.points || 0, isUrgent: isActiveUrgent(task),
+    });
     setEditingTaskData(task);
     setIsAddingTask(true);
   };
 
   const handleSaveTask = async () => {
-    if (!newTask.title || !newTask.project || !newTask.date || !newTask.time || !newTask.picName) {
+    if (user.role !== 'Admin' || editBlocked) return;
+    const picName = newTask.picName.trim();
+    const picEmail = normalizePicEmail(newTask.picEmail);
+    if (!newTask.title || !newTask.project || !newTask.date || !newTask.time || !picName) {
       return alert('Judul, Proyek, Tanggal, Waktu, dan Nama PIC wajib diisi!');
+    }
+    if ((!editingTaskData || editingTaskData.picEmail || picEmail) && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(picEmail)) {
+      return alert('Masukkan alamat email akun Google PIC yang valid.');
     }
     setIsSubmitting(true);
     try {
-      if (editingTaskData) {
-        await updateDoc(getDoc('tasks', editingTaskData.id), newTask);
-        handleAddActivity(`Mengedit tugas "${newTask.title}" untuk ${newTask.picName}`, 'Edit2', 'text-orange-500', 'bg-orange-50');
-      } else {
-        const addedTask = { ...newTask, status: 'To Do', doneAt: null, proofUrl: null, isDeleted: false, createdAt: new Date().toISOString() };
-        await addDoc(getCol('tasks'), addedTask);
-        handleAddActivity(`Assign tugas baru "${newTask.title}" ke ${newTask.picName}`, 'CalendarCheck', 'text-orange-500', 'bg-orange-50');
-      }
+      await changeTask(editingTaskData?.id, (current, urgentTasks) => {
+        const priorityChanged = !current || newTask.isUrgent !== isActiveUrgent(editingTaskData);
+        const isUrgent = current?.status !== 'Done' && (priorityChanged ? newTask.isUrgent : isActiveUrgent(current));
+        const fields = { ...newTask, picName, picEmail, isUrgent };
+        const now = new Date().toISOString();
+        if (!current) return { ...fields, status: 'To Do', doneAt: null, proofUrl: null, isDeleted: false, createdAt: now };
+        ensureTaskUnlocked(current, urgentTasks);
+        const currentEmail = normalizePicEmail(current.picEmail);
+        const changedPic = currentEmail && picEmail ? currentEmail !== picEmail
+          : normalizePicName(current.picName) !== normalizePicName(picName);
+        if (!changedPic) return fields;
+        const previousAssignment = {
+          picEmail: currentEmail, picName: current.picName || '',
+          startedAt: current.picAssignedAt || current.createdAt || '', endedAt: now,
+        };
+        return { ...fields, picAssignedAt: now, previousPicAssignments: [...(current.previousPicAssignments || []), previousAssignment] };
+      });
+      handleAddActivity(editingTaskData ? `Mengedit tugas "${newTask.title}" untuk ${picName}`
+        : `Assign tugas baru "${newTask.title}" ke ${picName}`, editingTaskData ? 'Edit2' : 'CalendarCheck', 'text-orange-500', 'bg-orange-50');
       setIsAddingTask(false);
-    } catch (error) { alert("Gagal menyimpan ke Database."); } finally { setIsSubmitting(false); }
+    } catch (error) { alert(`Gagal menyimpan tugas: ${error.message}`); } finally { setIsSubmitting(false); }
   };
 
   const handleStatusChange = async (task, newStatus) => {
+    if (!TASK_STATUSES.includes(newStatus) || newStatus === task.status || pendingTaskId) return;
+    if (!canChangeTaskStatus(task, user) || getBlockingUrgentTasks(task, activeUrgentTasks).length) return;
     if (newStatus === 'Done') {
+      setSelectedProof(null);
+      uploadedProof.current = null;
       setProofModal({ isOpen: true, task });
     } else {
-      try { 
-        await updateDoc(getDoc('tasks', task.id), { status: newStatus, doneAt: null }); 
+      setPendingTaskId(task.id);
+      try {
+        await changeTask(task.id, (current, urgentTasks) => {
+          ensureTaskStatusAccess(current, user);
+          ensureTaskUnlocked({ ...current, status: newStatus }, urgentTasks);
+          return { status: newStatus, doneAt: null };
+        });
         handleAddActivity(`Status "${task.title}" jadi ${newStatus}`, 'RefreshCw', 'text-orange-500', 'bg-orange-50'); 
-      } catch (error) { console.error(error); }
+      } catch (error) { alert(`Gagal mengubah status: ${error.message}`); }
+      finally { setPendingTaskId(null); }
     }
   };
 
+  const handleToggleUrgent = async (task) => {
+    if (user.role !== 'Admin' || pendingTaskId || task.status === 'Done') return;
+    const isUrgent = !isActiveUrgent(task);
+    setPendingTaskId(task.id);
+    try {
+      await changeTask(task.id, current => {
+        if (current.status === 'Done') throw new Error('Tugas sudah selesai.');
+        return { isUrgent };
+      });
+      handleAddActivity(`${isUrgent ? 'Menetapkan' : 'Mencabut'} prioritas Urgent untuk "${task.title}"`, 'AlertTriangle', 'text-red-600', 'bg-red-50');
+    } catch (error) { alert(`Gagal mengubah prioritas: ${error.message}`); }
+    finally { setPendingTaskId(null); }
+  };
+
   const handleUploadProof = async () => {
+    if (isSubmitting || proofBlocked) return;
     if (!selectedProof) return alert("Pilih foto screenshot tugas terlebih dahulu!");
     setIsSubmitting(true);
     setUploadProgress(20);
 
     try {
-       const task = proofModal.task;
-       const base64Data = await fileToBase64(selectedProof);
-       setUploadProgress(50);
-       
-       const safeFileName = `Submit_Tugas_${task.picName}_${new Date().getTime()}.jpg`;
-       let taskYear = new Date(task.date).getFullYear().toString();
-       let taskCategory = "Umum";
-       const folderPathStr = `APP DKPM/Proyek ${taskYear}/${taskCategory}/${task.project}/09. SUBMISSION/Task Submit App`;
+       const validate = (current, urgentTasks) => {
+         ensureTaskStatusAccess(current, user);
+         ensureTaskUnlocked(current, urgentTasks);
+         if (current.status === 'Done') throw new Error('Tugas sudah selesai.');
+       };
+       const task = await changeTask(proofModal.task.id, validate);
+       let proofUrl = uploadedProof.current?.file === selectedProof ? uploadedProof.current.url : null;
+       if (!proofUrl) {
+         const base64Data = await fileToBase64(selectedProof);
+         setUploadProgress(50);
+         const safeFileName = `Submit_Tugas_${task.picName}_${Date.now()}.jpg`;
+         const taskYear = new Date(task.date).getFullYear();
+         const folderPath = `APP DKPM/Proyek ${taskYear}/Umum/${task.project}/09. SUBMISSION/Task Submit App`;
+         const response = await fetch(GOOGLE_SCRIPT_URL, {
+           method: 'POST',
+           headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+           body: JSON.stringify({
+             action: 'uploadCatalog',
+             folderPath,
+             fileData: { name: safeFileName, mimeType: base64Data.mimeType, base64: base64Data.base64 },
+             title: `Bukti Tugas ${task.title}`,
+             fileName: safeFileName,
+           }),
+         });
+         const result = await response.json();
+         setUploadProgress(85);
 
-       const response = await fetch(GOOGLE_SCRIPT_URL, {
-          method: "POST",
-          headers: { "Content-Type": "text/plain;charset=utf-8" },
-          body: JSON.stringify({
-            action: "uploadCatalog",
-            folderPath: folderPathStr,
-            fileData: { name: safeFileName, mimeType: base64Data.mimeType, base64: base64Data.base64 },
-            title: `Bukti Tugas ${task.title}`,
-            fileName: safeFileName
-          }),
-        });
-        
-        let resultText = await response.text();
-        let result = JSON.parse(resultText);
-        setUploadProgress(85);
+         if (result?.status !== 'success' || !result.url) {
+           throw new Error(result?.message || 'Gagal mendapatkan tautan dari Drive.');
+         }
+         proofUrl = result.url;
+         uploadedProof.current = { file: selectedProof, url: proofUrl };
+       }
 
-        if (result && result.status === 'success' && result.url) {
-           await updateDoc(getDoc('tasks', task.id), { 
-             status: 'Done', 
-             doneAt: new Date().toISOString(),
-             proofUrl: result.url 
-           });
-           handleAddActivity(`"${task.picName}" menyelesaikan tugas "${task.title}" dengan bukti foto`, 'CheckCircle2', 'text-green-500', 'bg-green-50');
-        } else {
-           throw new Error(result.message || "Gagal mendapatkan tautan dari Drive.");
-        }
+       await changeTask(task.id, (current, urgentTasks) => {
+         validate(current, urgentTasks);
+         return { status: 'Done', doneAt: new Date().toISOString(), proofUrl, isUrgent: false };
+       });
+       handleAddActivity(`"${task.picName}" menyelesaikan tugas "${task.title}" dengan bukti foto`, 'CheckCircle2', 'text-green-500', 'bg-green-50');
         
         setUploadProgress(100);
         setTimeout(() => {
            setIsSubmitting(false);
            setProofModal({ isOpen: false, task: null });
            setSelectedProof(null);
+           uploadedProof.current = null;
            setUploadProgress(0);
         }, 500);
 
@@ -798,13 +941,19 @@ function TugasView({ databaseProyek, user, tasks, handleAddActivity, currentYear
   };
 
   const executeDeleteTask = async () => {
-    if(!deleteConfirm) return;
+    if (!deleteConfirm || isSubmitting || user.role !== 'Admin') return;
+    setIsSubmitting(true);
     try {
-      await updateDoc(getDoc('tasks', deleteConfirm.id), { isDeleted: true });
+      await changeTask(deleteConfirm.id, (current, urgentTasks) => {
+        ensureTaskUnlocked(current, urgentTasks);
+        return { isDeleted: true, isUrgent: false };
+      });
       handleAddActivity(`Admin menghapus (arsip) tugas "${deleteConfirm.title}"`, 'Trash2', 'text-red-500', 'bg-red-50');
       setDeleteConfirm(null);
     } catch(err) {
       alert("Gagal menghapus tugas: " + err.message);
+    } finally {
+      setIsSubmitting(false);
     }
   };
 
@@ -816,32 +965,43 @@ function TugasView({ databaseProyek, user, tasks, handleAddActivity, currentYear
 
   const taskStatusOptions = [
     { value: 'All', label: 'Semua' },
+    { value: 'Urgent', label: 'Urgent' },
     { value: 'To Do', label: 'To Do' },
     { value: 'In Progress', label: 'In Progress' },
     { value: 'Done', label: 'Done' },
   ];
 
-  const taskStatusCounts = yearlyTasks.reduce((counts, task) => {
+  const picFilterOptions = [...new Map(yearlyTasks.filter(task => normalizePicName(task.picName))
+    .map(task => [normalizePicName(task.picName), task.picName.trim()])).entries()]
+    .sort(([, first], [, second]) => first.localeCompare(second, 'id', { sensitivity: 'base' }));
+  const tasksForPic = taskPicFilter
+    ? yearlyTasks.filter(task => normalizePicName(task.picName) === taskPicFilter)
+    : yearlyTasks;
+  const taskStatusCounts = tasksForPic.reduce((counts, task) => {
     counts.All += 1;
+    if (isActiveUrgent(task)) counts.Urgent += 1;
     if (Object.prototype.hasOwnProperty.call(counts, task.status)) counts[task.status] += 1;
     return counts;
-  }, { All: 0, 'To Do': 0, 'In Progress': 0, Done: 0 });
+  }, { All: 0, Urgent: 0, 'To Do': 0, 'In Progress': 0, Done: 0 });
 
-  const visibleTasks = yearlyTasks
+  const visibleTasks = tasksForPic
     .filter(task => {
+      if (taskStatusFilter === 'Urgent') return isActiveUrgent(task);
       if (taskStatusFilter !== 'All') return task.status === taskStatusFilter;
       if (task.status !== 'Done' || !task.doneAt) return true;
       const diffDays = (new Date() - new Date(task.doneAt)) / (1000 * 3600 * 24);
       return diffDays <= 3;
     })
     .sort((a, b) => {
+      const priority = getTaskDisplayPriority(a, activeUrgentTasks) - getTaskDisplayPriority(b, activeUrgentTasks);
+      if (priority) return priority;
       if (taskSort === 'name-asc' || taskSort === 'name-desc') {
         const comparison = (a.title || '').localeCompare(b.title || '', 'id', { sensitivity: 'base' });
         return taskSort === 'name-asc' ? comparison : -comparison;
       }
 
-      const aDeadline = new Date(`${a.date}T${a.time || '23:59'}:00`).getTime();
-      const bDeadline = new Date(`${b.date}T${b.time || '23:59'}:00`).getTime();
+      const aDeadline = getTaskDeadline(a)?.getTime() ?? Infinity;
+      const bDeadline = getTaskDeadline(b)?.getTime() ?? Infinity;
       return taskSort === 'date-desc' ? bDeadline - aDeadline : aDeadline - bDeadline;
     });
 
@@ -869,7 +1029,7 @@ function TugasView({ databaseProyek, user, tasks, handleAddActivity, currentYear
           <button onClick={() => setIsAddingTask(false)} className="bg-slate-100 text-slate-500 w-8 h-8 rounded-full flex items-center justify-center hover:bg-slate-200"><X size={18} /></button>
         </div>
 
-        <div className="bg-white p-4 rounded-3xl shadow-sm border border-slate-100 space-y-4">
+        <fieldset disabled={isSubmitting || editBlocked} className="min-w-0 bg-white p-4 rounded-3xl shadow-sm border border-slate-100 space-y-4">
           <div className="bg-orange-50 border border-orange-100 text-orange-800 text-[10px] p-2 rounded-lg font-medium flex gap-2">
             <AlertTriangle size={14} className="shrink-0 mt-0.5 text-orange-600"/> Hak Akses: Form ini hanya dapat digunakan oleh Admin untuk mengassign tugas ke tim.
           </div>
@@ -897,7 +1057,12 @@ function TugasView({ databaseProyek, user, tasks, handleAddActivity, currentYear
               <label className="block text-[11px] font-bold text-slate-500 mb-1.5 uppercase">4. Nama PIC (Assign Ke)</label>
               <div className="relative">
                 <User className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" size={16} />
-                <input type="text" list="pic-history-list" placeholder="Pilih atau ketik..." value={newTask.picName} onChange={e => setNewTask({...newTask, picName: e.target.value})} className="w-full pl-9 p-3 bg-slate-50 border border-slate-200 rounded-xl text-sm outline-none focus:ring-2 focus:ring-orange-500" />
+                <input type="text" list="pic-history-list" placeholder="Pilih atau ketik..." value={newTask.picName} onChange={e => {
+                  const name = e.target.value;
+                  const knownEmails = new Set(tasks.filter(task => normalizePicName(task.picName) === normalizePicName(name))
+                    .map(task => normalizePicEmail(task.picEmail)).filter(Boolean));
+                  setNewTask({ ...newTask, picName: name, picEmail: knownEmails.size === 1 ? [...knownEmails][0] : '' });
+                }} className="w-full pl-9 p-3 bg-slate-50 border border-slate-200 rounded-xl text-sm outline-none focus:ring-2 focus:ring-orange-500" />
                 <datalist id="pic-history-list">
                   {uniquePICs.map((name, idx) => <option key={idx} value={name} />)}
                 </datalist>
@@ -908,6 +1073,21 @@ function TugasView({ databaseProyek, user, tasks, handleAddActivity, currentYear
               <input type="number" value={newTask.points || ''} onChange={e => setNewTask({...newTask, points: parseInt(e.target.value) || 0})} className="w-full p-3 bg-slate-50 border border-slate-200 rounded-xl text-sm outline-none focus:ring-2 focus:ring-orange-500" placeholder="Cth: 10" />
             </div>
           </div>
+          <label className="block">
+            <span className="block text-[11px] font-bold text-slate-500 mb-1.5 uppercase">Email akun Google PIC</span>
+            <input type="email" value={newTask.picEmail} onChange={e => setNewTask({ ...newTask, picEmail: e.target.value })}
+              placeholder="Email yang dipakai untuk login" required={!editingTaskData}
+              className="w-full p-3 bg-slate-50 border border-slate-200 rounded-xl text-sm outline-none focus:ring-2 focus:ring-orange-500" />
+          </label>
+          {editingTask?.status !== 'Done' && (
+            <label className="flex items-start gap-3 rounded-xl border border-red-200 bg-red-50 p-3 text-red-800 cursor-pointer">
+              <input type="checkbox" checked={newTask.isUrgent} onChange={e => setNewTask({ ...newTask, isUrgent: e.target.checked })}
+                className="mt-0.5 h-4 w-4 accent-red-600" />
+              <span className="text-xs font-bold">Tandai Urgent
+                <span className="block pt-1 text-[11px] font-medium">Tugas reguler PIC terkunci. Batas toleransi mengikuti deadline tugas ini.</span>
+              </span>
+            </label>
+          )}
           <div>
             <label className="block text-[11px] font-bold text-slate-500 mb-1.5 uppercase">5. Keterangan Tambahan</label>
             <div className="relative">
@@ -921,7 +1101,8 @@ function TugasView({ databaseProyek, user, tasks, handleAddActivity, currentYear
               {isSubmitting ? 'Menyimpan...' : (editingTaskData ? 'Perbarui' : 'Simpan Tugas')}
             </button>
           </div>
-        </div>
+        </fieldset>
+        {editBlocked && <p role="status" className="text-sm font-semibold text-red-700">Tugas ini sedang terkunci atau sudah tidak tersedia.</p>}
       </div>
     );
   }
@@ -933,7 +1114,7 @@ function TugasView({ databaseProyek, user, tasks, handleAddActivity, currentYear
           <h2 className="text-xl font-bold text-slate-800">Daftar Tugas</h2>
           <div className="flex items-center gap-2 mt-1">
             <CalendarDays size={14} className="text-orange-500" />
-            <select value={selectedYear} onChange={(e) => setSelectedYear(e.target.value)} className="bg-transparent text-sm font-bold text-orange-600 outline-none cursor-pointer">
+            <select value={selectedYear} onChange={(e) => { setSelectedYear(e.target.value); setTaskPicFilter(''); }} className="bg-transparent text-sm font-bold text-orange-600 outline-none cursor-pointer">
               <option value={(parseInt(currentYear) - 1).toString()}>{parseInt(currentYear) - 1}</option>
               <option value={currentYear}>{currentYear}</option>
               <option value={(parseInt(currentYear) + 1).toString()}>{parseInt(currentYear) + 1}</option>
@@ -989,19 +1170,30 @@ function TugasView({ databaseProyek, user, tasks, handleAddActivity, currentYear
           })}
         </div>
 
-        <div className="relative mt-2.5">
-          <ArrowUpDown size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none" />
-          <select
-            value={taskSort}
-            onChange={(e) => setTaskSort(e.target.value)}
-            aria-label="Urutkan daftar tugas"
-            className="w-full appearance-none bg-slate-50 border border-slate-200 text-slate-700 pl-9 pr-8 py-2.5 rounded-xl text-[11px] font-bold outline-none cursor-pointer focus:ring-2 focus:ring-orange-500"
-          >
-            <option value="date-asc">Deadline terdekat</option>
-            <option value="date-desc">Deadline terjauh</option>
-            <option value="name-asc">Nama tugas A–Z</option>
-            <option value="name-desc">Nama tugas Z–A</option>
-          </select>
+        <div className="mt-2.5 grid gap-2 sm:grid-cols-2">
+          <div className="relative">
+            <User size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none" />
+            <select value={taskPicFilter} onChange={(e) => setTaskPicFilter(e.target.value)} aria-label="Filter PIC"
+              className="w-full bg-slate-50 border border-slate-200 text-slate-700 pl-9 pr-3 py-2.5 rounded-xl text-[11px] font-bold outline-none cursor-pointer focus:ring-2 focus:ring-orange-500">
+              <option value="">Semua PIC</option>
+              {taskPicFilter && !picFilterOptions.some(([value]) => value === taskPicFilter) && <option value={taskPicFilter}>{taskPicFilter}</option>}
+              {picFilterOptions.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+            </select>
+          </div>
+          <div className="relative">
+            <ArrowUpDown size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none" />
+            <select
+              value={taskSort}
+              onChange={(e) => setTaskSort(e.target.value)}
+              aria-label="Urutkan daftar tugas"
+              className="w-full bg-slate-50 border border-slate-200 text-slate-700 pl-9 pr-3 py-2.5 rounded-xl text-[11px] font-bold outline-none cursor-pointer focus:ring-2 focus:ring-orange-500"
+            >
+              <option value="date-asc">Deadline terdekat</option>
+              <option value="date-desc">Deadline terjauh</option>
+              <option value="name-asc">Nama tugas A–Z</option>
+              <option value="name-desc">Nama tugas Z–A</option>
+            </select>
+          </div>
         </div>
       </div>
 
@@ -1011,27 +1203,52 @@ function TugasView({ databaseProyek, user, tasks, handleAddActivity, currentYear
             <CalendarCheck size={32} className="mx-auto text-slate-300 mb-2" />
             <p className="text-sm font-bold text-slate-600">Tidak ada tugas yang cocok dengan filter.</p>
             <p className="text-[10px] text-slate-400 mt-1">Tahun {selectedYear} · {taskStatusFilter === 'All' ? 'Semua status' : taskStatusFilter}</p>
-            {taskStatusFilter !== 'All' && (
-              <button type="button" onClick={() => setTaskStatusFilter('All')} className="mt-3 text-[10px] font-bold text-orange-600 bg-orange-50 px-3 py-2 rounded-lg hover:bg-orange-100">
+            {(taskStatusFilter !== 'All' || taskPicFilter) && (
+              <button type="button" onClick={() => { setTaskStatusFilter('All'); setTaskPicFilter(''); }} className="mt-3 text-[10px] font-bold text-orange-600 bg-orange-50 px-3 py-2 rounded-lg hover:bg-orange-100">
                 Tampilkan Semua
               </button>
             )}
           </div>
         ) : (
-          visibleTasks.map((task) => (
-            <div key={task.id} className={`bg-white p-4 rounded-2xl shadow-sm border ${task.status === 'Done' ? 'border-green-100 opacity-90' : 'border-slate-100'} relative group`}>
-              <div className="flex justify-between items-start mb-2">
-                <select value={task.status} onChange={(e) => handleStatusChange(task, e.target.value)} className={`appearance-none px-3 py-1 rounded-lg text-[10px] font-bold uppercase tracking-wider outline-none cursor-pointer shadow-sm text-center border ${getStatusColor(task.status)}`}>
-                  <option value="To Do">TO DO</option><option value="In Progress">IN PROGRESS</option><option value="Done">DONE</option>
-                </select>
-                <div className="flex items-center gap-2">
+          visibleTasks.map((task) => {
+            const urgent = isActiveUrgent(task);
+            const blockers = getBlockingUrgentTasks(task, activeUrgentTasks);
+            const locked = blockers.length > 0;
+            const inProgress = task.status === 'In Progress' && !locked;
+            const StatusIcon = locked ? Lock : task.status === 'Done' ? CheckCircle2 : inProgress ? Play : Clock;
+            const canChangeStatus = canChangeTaskStatus(task, user) && !locked;
+            return (
+            <article key={task.id} className={`p-4 rounded-2xl shadow-sm border relative ${locked ? 'bg-slate-50 border-slate-200' : 'bg-white border-slate-100'} ${urgent ? 'task-card-urgent' : inProgress ? 'task-card-progress' : ''}`}>
+              <div className="flex flex-wrap justify-between items-start gap-2 mb-2">
+                <div className="flex items-center flex-wrap gap-2">
+                  <label className={`relative inline-flex items-center rounded-xl ${getStatusColor(task.status)}`}>
+                    <StatusIcon aria-hidden="true" size={16} className="absolute left-3 pointer-events-none" />
+                    <select value={TASK_STATUSES.includes(task.status) ? task.status : 'To Do'}
+                      aria-label={`Status ${task.title}`} disabled={!canChangeStatus || Boolean(pendingTaskId)}
+                      title={locked ? 'Terkunci oleh tugas Urgent' : canChangeStatus ? 'Ubah status tugas' : 'Status dikelola oleh PIC atau Admin'}
+                      onChange={(e) => handleStatusChange(task, e.target.value)}
+                      className="min-h-11 appearance-none rounded-xl border border-current/20 bg-transparent py-2.5 pl-9 pr-9 text-sm font-bold outline-none cursor-pointer focus-visible:ring-2 focus-visible:ring-orange-500 disabled:cursor-default">
+                      {TASK_STATUSES.map(status => <option key={status} value={status}>{status}</option>)}
+                    </select>
+                    {canChangeStatus && <ChevronDown aria-hidden="true" size={15} className="absolute right-3 pointer-events-none" />}
+                  </label>
+                  {urgent && <span className="inline-flex items-center gap-1.5 rounded-lg bg-red-100 px-2.5 py-1.5 text-xs font-bold text-red-800"><Siren size={14} /> Urgent</span>}
+                  {locked && <span className="inline-flex items-center gap-1.5 rounded-lg bg-slate-200 px-2.5 py-1.5 text-xs font-bold text-slate-700"><Lock size={13} /> Terkunci</span>}
+                </div>
+                <div className="flex items-center gap-2 flex-wrap">
                   <span className={`text-xs font-semibold flex items-center gap-1 ${task.status === 'Done' ? 'text-slate-400 line-through' : 'text-slate-600'}`}>
-                    <Clock size={12}/> {new Date(task.date).toLocaleDateString('id-ID', {day:'numeric', month:'short'})}, {task.time}
+                    <Clock size={12}/> {urgent && 'Batas Urgent '}{formatTaskDeadline(task, !urgent)}
                   </span>
                   {user.role === 'Admin' && (
-                    <div className="flex items-center gap-1 ml-1 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity">
-                      <button onClick={() => handleOpenEditForm(task)} className="text-slate-400 hover:text-orange-600 p-1 bg-slate-50 hover:bg-orange-50 rounded" title="Edit Tugas"><Edit2 size={12} /></button>
-                      <button onClick={() => setDeleteConfirm(task)} className="text-slate-400 hover:text-red-600 p-1 bg-slate-50 hover:bg-red-50 rounded" title="Hapus Tugas (Tidak memotong skor Kinerja)"><Trash2 size={12} /></button>
+                    <div className="flex items-center gap-1">
+                      {task.status !== 'Done' && (
+                        <button type="button" onClick={() => handleToggleUrgent(task)} disabled={Boolean(pendingTaskId)} aria-pressed={urgent}
+                          className={`flex min-h-8 items-center gap-1 rounded-lg px-2 text-xs font-bold disabled:opacity-50 ${urgent ? 'text-red-800 bg-red-100 hover:bg-red-200' : 'text-red-700 hover:bg-red-50'}`}>
+                          <Siren size={14} /> {urgent ? 'Cabut Urgent' : 'Jadikan Urgent'}
+                        </button>
+                      )}
+                      <button onClick={() => handleOpenEditForm(task)} disabled={locked} className="text-slate-500 hover:text-orange-600 p-2 rounded-lg disabled:opacity-40" title="Edit Tugas"><Edit2 size={14} /></button>
+                      <button onClick={() => setDeleteConfirm(task)} disabled={locked} className="text-slate-500 hover:text-red-600 p-2 rounded-lg disabled:opacity-40" title="Hapus Tugas (Tidak memotong skor Kinerja)"><Trash2 size={14} /></button>
                     </div>
                   )}
                 </div>
@@ -1040,6 +1257,12 @@ function TugasView({ databaseProyek, user, tasks, handleAddActivity, currentYear
                 {task.title}
                 {task.points > 0 && <span className="inline-block align-middle ml-2 text-[10px] font-bold bg-orange-100 text-orange-700 px-2 py-0.5 rounded-md">{task.points} Pts</span>}
               </h3>
+              {locked && <p className="mt-1 text-xs text-slate-600">Menunggu {blockers.map(blocker => blocker.title).join(', ')}.</p>}
+              {task.deadlineToleranceMs > 0 && (
+                <p className="mt-1 text-xs font-semibold text-slate-600">
+                  Toleransi Urgent +{formatDeadlineTolerance(task.deadlineToleranceMs)}{urgent && ` · Deadline ${formatTaskDeadline(task)}`}
+                </p>
+              )}
               {task.desc && <div className="mt-2 mb-1 p-2 rounded-r-lg border-l-2 bg-slate-50 border-slate-300"><p className="text-[10px] italic leading-snug text-slate-500">"{task.desc}"</p></div>}
               
               <div className="mt-2 space-y-1">
@@ -1059,8 +1282,9 @@ function TugasView({ databaseProyek, user, tasks, handleAddActivity, currentYear
                   </button>
                 )}
               </div>
-            </div>
-          ))
+            </article>
+            );
+          })
         )}
       </div>
 
@@ -1075,7 +1299,7 @@ function TugasView({ databaseProyek, user, tasks, handleAddActivity, currentYear
                <Camera size={24} className="text-orange-500 mx-auto mb-2" />
                <p className="text-xs font-bold text-orange-800 mb-1">{selectedProof ? selectedProof.name : 'Pilih Foto / Screenshot'}</p>
                <input type="file" accept="image/*" onChange={(e) => setSelectedProof(e.target.files[0])} className="hidden" ref={proofFileInput} />
-               <button onClick={() => proofFileInput.current?.click()} className="mt-2 bg-white border border-orange-200 text-orange-600 px-4 py-1.5 rounded-lg text-[10px] font-bold shadow-sm">Buka Galeri/Kamera</button>
+               <button disabled={isSubmitting || proofBlocked} onClick={() => proofFileInput.current?.click()} className="mt-2 bg-white border border-orange-200 text-orange-600 px-4 py-1.5 rounded-lg text-[10px] font-bold shadow-sm disabled:opacity-50">Buka Galeri/Kamera</button>
              </div>
 
              {isSubmitting && (
@@ -1085,7 +1309,8 @@ function TugasView({ databaseProyek, user, tasks, handleAddActivity, currentYear
                </div>
              )}
 
-             <button disabled={isSubmitting} onClick={handleUploadProof} className="w-full py-3 bg-orange-600 text-white rounded-xl text-sm font-bold shadow-md hover:bg-orange-700 transition-colors disabled:opacity-50">
+             {proofBlocked && <p role="status" className="mb-3 text-xs font-semibold text-red-700">Pengiriman bukti terkunci atau tugas sudah tidak tersedia.</p>}
+             <button disabled={isSubmitting || proofBlocked} onClick={handleUploadProof} className="w-full py-3 bg-orange-600 text-white rounded-xl text-sm font-bold shadow-md hover:bg-orange-700 transition-colors disabled:opacity-50">
                {isSubmitting ? 'Memproses...' : 'Submit Tugas & Bukti'}
              </button>
           </div>
@@ -1100,7 +1325,7 @@ function TugasView({ databaseProyek, user, tasks, handleAddActivity, currentYear
              <p className="text-sm text-slate-500 mb-6 text-center leading-relaxed">Anda yakin ingin menghapus tugas <b className="text-slate-700">"{deleteConfirm.title}"</b>? (Skor tim yang sudah didapat tidak akan berkurang).</p>
              <div className="flex gap-3 justify-center">
                <button onClick={() => setDeleteConfirm(null)} className="flex-1 py-3 bg-slate-100 text-slate-700 rounded-xl text-sm font-bold">Batal</button>
-               <button onClick={executeDeleteTask} className="flex-1 py-3 bg-red-600 text-white rounded-xl text-sm font-bold shadow-md hover:bg-red-700">Ya, Hapus</button>
+               <button disabled={isSubmitting} onClick={executeDeleteTask} className="flex-1 py-3 bg-red-600 text-white rounded-xl text-sm font-bold shadow-md hover:bg-red-700 disabled:opacity-50">Ya, Hapus</button>
              </div>
           </div>
         </div>
@@ -1123,7 +1348,7 @@ function TugasView({ databaseProyek, user, tasks, handleAddActivity, currentYear
                  <tr key={i} className="pdf-page-break" style={{ borderBottom: '1px solid #e2e8f0' }}>
                     <td style={{ padding: '10px' }}>{i + 1}</td><td style={{ padding: '10px', fontWeight: 'bold' }}>{t.title}</td>
                     <td style={{ padding: '10px' }}>{t.project}</td><td style={{ padding: '10px', color: '#f97316', fontWeight: 'bold' }}>{t.picName}</td>
-                    <td style={{ padding: '10px' }}>{t.date} {t.time}</td><td style={{ padding: '10px' }}>{t.status}</td>
+                    <td style={{ padding: '10px' }}>{formatTaskDeadline(t)}</td><td style={{ padding: '10px' }}>{t.status}</td>
                  </tr>
                ))}
             </tbody>
@@ -1182,7 +1407,8 @@ function KinerjaView({ tasks, catalogLoans, currentYear, handleAddActivity }) {
       picTasks.forEach(task => {
         if (!task.date) return;
         
-        const deadline = new Date(`${task.date}T${task.time || '23:59'}:00`);
+        const deadline = getTaskDeadline(task);
+        if (!deadline) return;
         
         if (task.status === 'Done') {
           const doneDate = task.doneAt ? new Date(task.doneAt) : new Date(deadline);
@@ -1360,7 +1586,7 @@ function KinerjaView({ tasks, catalogLoans, currentYear, handleAddActivity }) {
                   {emp.tasksList.sort((a,b) => new Date(a.date) - new Date(b.date)).map((t, i) => (
                     <tr key={i}>
                        <td style={{ border: '1px solid #e2e8f0', padding: '6px' }}>{t.title}</td><td style={{ border: '1px solid #e2e8f0', padding: '6px' }}>{t.project}</td>
-                       <td style={{ border: '1px solid #e2e8f0', padding: '6px' }}>{t.date}</td><td style={{ border: '1px solid #e2e8f0', padding: '6px', color: t.status === 'Done' ? '#16a34a' : '#ea580c', fontWeight:'bold' }}>{t.status}</td>
+                       <td style={{ border: '1px solid #e2e8f0', padding: '6px' }}>{formatTaskDeadline(t)}</td><td style={{ border: '1px solid #e2e8f0', padding: '6px', color: t.status === 'Done' ? '#16a34a' : '#ea580c', fontWeight:'bold' }}>{t.status}</td>
                     </tr>
                   ))}
                 </tbody>

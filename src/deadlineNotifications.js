@@ -1,3 +1,5 @@
+import { getTaskDeadline } from './taskWorkflow.js';
+
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
 
@@ -11,12 +13,7 @@ export const DEADLINE_REMINDER_STAGES = [
   { key: 'due', offsetMs: 0, label: 'sekarang', channelId: 'dkpm-deadline-urgent' },
 ];
 
-export function parseTaskDeadline(task) {
-  if (!task?.date) return null;
-  const time = /^\d{2}:\d{2}$/.test(task.time || '') ? task.time : '23:59';
-  const deadline = new Date(`${task.date}T${time}:00`);
-  return Number.isNaN(deadline.getTime()) ? null : deadline;
-}
+export const parseTaskDeadline = getTaskDeadline;
 
 export function notificationIdFor(taskId, stageKey) {
   const input = `${taskId}:${stageKey}`;

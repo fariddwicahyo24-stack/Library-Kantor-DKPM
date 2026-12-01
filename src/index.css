@@ -1,3 +1,40 @@
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
+
+@property --task-border-angle {
+  syntax: '<angle>';
+  inherits: false;
+  initial-value: 0deg;
+}
+
+.task-card-progress,
+.task-card-urgent {
+  border: 2px solid transparent;
+  background: linear-gradient(white, white) padding-box,
+    conic-gradient(from var(--task-border-angle), var(--task-track) 0 64%, var(--task-runner) 88%, var(--task-track)) border-box;
+  animation: task-border-travel 3s linear infinite;
+}
+
+.task-card-progress {
+  --task-track: #fed7aa;
+  --task-runner: #ea580c;
+}
+
+.task-card-urgent {
+  --task-track: #fca5a5;
+  --task-runner: #dc2626;
+  animation-duration: 2.2s;
+}
+
+@keyframes task-border-travel {
+  to { --task-border-angle: 360deg; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .task-card-progress,
+  .task-card-urgent {
+    animation: none;
+    border-color: var(--task-runner);
+  }
+}
